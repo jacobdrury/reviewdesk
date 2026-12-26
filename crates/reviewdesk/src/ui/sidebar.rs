@@ -1,288 +1,243 @@
-//! Linear-style sidebar from locked HITL [#71](https://github.com/jacobdrury/reviewdesk/issues/71)
-//! (`prototype/pull-requests-list-nav` @ `cb0f2c3`), which supersedes #58 for nav contents.
-//!
-//! Inbox + Pull requests (global) + Workspace / Views chrome + Your repositories (scopes list).
+//! Sidebar: Inbox, Pull requests, and one row for each repository.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex, v_flex,
 };
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, WeakEntity, div, prelude::FluentBuilder as _, px,
+    Action, AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    prelude::FluentBuilder as _, px,
 };
 
-use crate::app::ReviewDesk;
-use crate::review_session::{Intent, LoadState, SessionView, SidebarTab};
+use reviewdesk_core::{VIEW_ID_ALL_PRS, ViewId};
 
-const SIDEBAR_WIDTH: f32 = 244.;
+use crate::app::ReviewDesk;
+use crate::commands::{KEY_CONTEXT, ShowCommands, ShowInbox, ShowPullRequests};
+use crate::messages::short_repo;
+use crate::review_session::{Intent, LoadState, SessionView, SidebarTab};
+use crate::ui::common::{Desk, act, hovered, section_title, selected};
+use crate::ui::picker::open_commands;
+
+pub(crate) const SIDEBAR_WIDTH: Pixels = px(232.);
 
 pub(crate) fn render_sidebar(
     view: &SessionView,
-    entity: WeakEntity<ReviewDesk>,
     cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
+    let desk = cx.entity().downgrade();
     let pane = &view.pull_requests_pane;
-    let global_prs = pane.repo_scope.is_none();
-    let repos = pane.repositories.clone();
-    let repo_counts = pane.repo_counts.clone();
-    let inbox_selected = view.sidebar_tab == SidebarTab::Inbox;
-    let inbox_badge = inbox_unread_count(view);
-    let pr_badge = (pane.cache_count > 0).then_some(pane.cache_count);
-
-    let mut side = v_flex()
-        .w(px(SIDEBAR_WIDTH))
-        .flex_shrink_0()
+    let on_pull_requests = view.sidebar_tab == SidebarTab::PullRequests;
+    let unread = match &view.inbox {
+        LoadState::Ready(threads) => threads.iter().filter(|thread| thread.unread).count(),
+        _ => 0,
+    };
+    let repositories = pane.repo_counts.iter().map(|(repo, count)| {
+        let scope = repo.clone();
+        nav_row(
+            NavRow {
+                id: format!("repo-{repo}").into(),
+                icon: IconName::Folder,
+                label: short_repo(repo).to_string().into(),
+                hint: repo.clone().into(),
+                action: None,
+                selected: on_pull_requests && pane.repo_scope.as_ref() == Some(repo),
+                count: *count,
+            },
+            &desk,
+            move |desk, cx| show_repository(desk, Some(scope.clone()), cx),
+            cx,
+        )
+    });
+    v_flex()
+        .w(SIDEBAR_WIDTH)
+        .flex_none()
         .h_full()
         .min_h_0()
         .px_2()
-        .py_2()
-        .gap_0()
+        .pt_2()
+        .gap_0p5()
         .border_r_1()
         .border_color(cx.theme().border)
         .bg(cx.theme().sidebar)
-        .child(
-            h_flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py(px(6.))
-                .child(
-                    div()
-                        .size(px(18.))
-                        .rounded_md()
-                        .bg(cx.theme().accent.opacity(0.55))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(cx.theme().foreground)
-                                .child("R"),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .font_medium()
-                        .truncate()
-                        .child("Review Desk"),
-                )
-                .child(
-                    Icon::new(IconName::Search)
-                        .xsmall()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    Icon::new(IconName::Plus)
-                        .xsmall()
-                        .text_color(cx.theme().muted_foreground),
-                ),
-        )
-        .child(div().h(px(6.)))
-        .child(side_nav_item(
-            SideNavItemProps {
-                id: SharedString::from("nav-inbox"),
+        .text_color(cx.theme().sidebar_foreground)
+        .child(render_brand(&desk, cx))
+        .child(nav_row(
+            NavRow {
+                id: "nav-inbox".into(),
                 icon: IconName::Inbox,
-                label: "Inbox",
-                selected: inbox_selected,
-                badge: inbox_badge,
-                target: NavTarget::Inbox,
-                entity: entity.clone(),
+                label: "Inbox".into(),
+                hint: "Inbox".into(),
+                action: Some(&ShowInbox),
+                selected: view.sidebar_tab == SidebarTab::Inbox,
+                count: unread,
             },
+            &desk,
+            |desk, cx| desk.dispatch(Intent::SelectSidebarTab(SidebarTab::Inbox), cx),
             cx,
         ))
-        .child(side_nav_item(
-            SideNavItemProps {
-                id: SharedString::from("nav-prs"),
-                icon: IconName::Github,
-                label: "Pull requests",
-                selected: view.sidebar_tab == SidebarTab::PullRequests && global_prs,
-                badge: pr_badge,
-                target: NavTarget::AllRepos,
-                entity: entity.clone(),
+        .child(nav_row(
+            NavRow {
+                id: "nav-pull-requests".into(),
+                icon: IconName::GitPullRequest,
+                label: "Pull requests".into(),
+                hint: "Pull requests".into(),
+                action: Some(&ShowPullRequests),
+                selected: on_pull_requests && pane.repo_scope.is_none(),
+                count: pane.cache_count,
             },
+            &desk,
+            |desk, cx| show_repository(desk, None, cx),
             cx,
         ))
-        .child(div().h(px(10.)))
-        .child(side_section("Workspace", cx))
-        .child(side_static(
-            SharedString::from("nav-views"),
-            IconName::Eye,
-            "Views",
-            cx,
-        ))
-        .child(div().h(px(10.)))
-        .child(side_section("Your repositories", cx));
-
-    for repo in repos.iter() {
-        let repo = repo.clone();
-        let selected =
-            view.sidebar_tab == SidebarTab::PullRequests && pane.repo_scope.as_ref() == Some(&repo);
-        let label = short_repo(&repo);
-        let badge = repo_counts
-            .iter()
-            .find(|(name, _)| name == &repo)
-            .map(|(_, n)| *n)
-            .filter(|n| *n > 0);
-        side = side.child(side_nav_item(
-            SideNavItemProps {
-                id: SharedString::from(format!("repo-{repo}")),
-                icon: IconName::Github,
-                label: &label,
-                selected,
-                badge,
-                target: NavTarget::Repo(repo),
-                entity: entity.clone(),
-            },
-            cx,
-        ));
-    }
-
-    side
-}
-
-fn inbox_unread_count(view: &SessionView) -> Option<usize> {
-    let LoadState::Ready(threads) = &view.inbox else {
-        return None;
-    };
-    let n = threads.iter().filter(|t| t.unread).count();
-    (n > 0).then_some(n)
-}
-
-fn side_section(label: &str, cx: &mut Context<ReviewDesk>) -> impl IntoElement {
-    div()
-        .px_2()
-        .py(px(4.))
-        .text_xs()
-        .font_medium()
-        .text_color(cx.theme().muted_foreground)
-        .child(label.to_string())
-}
-
-fn side_static(
-    id: SharedString,
-    icon: IconName,
-    label: &'static str,
-    cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    div().id(id).w_full().px_2().py(px(5.)).rounded_md().child(
-        h_flex()
-            .w_full()
-            .items_center()
-            .gap_2()
-            .child(
-                Icon::new(icon)
-                    .xsmall()
-                    .text_color(cx.theme().muted_foreground),
+        .when(!pane.repo_counts.is_empty(), |side| {
+            side.child(
+                section_title("Repositories", cx)
+                    .flex_none()
+                    .px_2()
+                    .pt_4()
+                    .pb_1(),
             )
             .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().sidebar_foreground)
-                    .child(label),
-            ),
-    )
-}
-
-#[derive(Clone)]
-enum NavTarget {
-    Inbox,
-    AllRepos,
-    Repo(String),
-}
-
-struct SideNavItemProps<'a> {
-    id: SharedString,
-    icon: IconName,
-    label: &'a str,
-    selected: bool,
-    badge: Option<usize>,
-    target: NavTarget,
-    entity: WeakEntity<ReviewDesk>,
-}
-
-fn side_nav_item(props: SideNavItemProps<'_>, cx: &mut Context<ReviewDesk>) -> impl IntoElement {
-    let SideNavItemProps {
-        id,
-        icon,
-        label,
-        selected,
-        badge,
-        target,
-        entity,
-    } = props;
-    let label = label.to_string();
-    // Soft selection — opaque sidebar_accent obliterates label text on some themes (#71).
-    let selected_bg = cx.theme().secondary.opacity(0.55);
-    let hover_bg = cx.theme().secondary.opacity(0.35);
-    let label_color = cx.theme().sidebar_foreground;
-    let muted = cx.theme().muted_foreground;
-
-    div()
-        .id(id)
-        .w_full()
-        .pl(px(8.))
-        .pr_2()
-        .py(px(5.))
-        .rounded_md()
-        .cursor_pointer()
-        .when(selected, |el| el.bg(selected_bg))
-        .when(!selected, |el| el.hover(move |style| style.bg(hover_bg)))
-        .on_click({
-            let target = target.clone();
-            move |_, _, cx| {
-                let _ = entity.update(cx, |this, cx| match &target {
-                    NavTarget::Inbox => {
-                        this.dispatch(Intent::SelectSidebarTab(SidebarTab::Inbox), cx);
-                    }
-                    NavTarget::AllRepos => {
-                        this.dispatch(Intent::SelectSidebarTab(SidebarTab::PullRequests), cx);
-                        this.dispatch(Intent::SetRepoScope { repo: None }, cx);
-                    }
-                    NavTarget::Repo(repo) => {
-                        this.dispatch(Intent::SelectSidebarTab(SidebarTab::PullRequests), cx);
-                        this.dispatch(
-                            Intent::SetRepoScope {
-                                repo: Some(repo.clone()),
-                            },
-                            cx,
-                        );
-                    }
-                });
-            }
+                v_flex()
+                    .id("repositories")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .gap_0p5()
+                    .pb_2()
+                    .overflow_y_scroll()
+                    .children(repositories),
+            )
         })
+}
+
+pub(super) fn show_repository(
+    desk: &mut ReviewDesk,
+    repo: Option<String>,
+    cx: &mut Context<ReviewDesk>,
+) {
+    desk.dispatch(Intent::SelectSidebarTab(SidebarTab::PullRequests), cx);
+    if repo.is_some() {
+        // The count beside the name is of every pull request in it.
+        desk.dispatch(Intent::SelectView(ViewId::new(VIEW_ID_ALL_PRS)), cx);
+    }
+    desk.dispatch(Intent::SetRepoScope { repo }, cx);
+}
+
+fn render_brand(desk: &Desk, cx: &App) -> impl IntoElement + use<> {
+    h_flex()
+        .flex_none()
+        .w_full()
+        .h(px(32.))
+        .mb_1()
+        .pl_2()
+        .gap_2()
+        .items_center()
         .child(
-            h_flex()
-                .w_full()
+            div()
+                .flex_none()
+                .size(px(18.))
+                .rounded_md()
+                .bg(cx.theme().foreground)
+                .text_color(cx.theme().background)
+                .flex()
                 .items_center()
-                .gap_2()
-                .child(Icon::new(icon).xsmall().text_color(if selected {
-                    label_color
-                } else {
-                    muted
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_sm()
-                        .truncate()
-                        .text_color(label_color)
-                        .child(label),
-                )
-                .when_some(badge.filter(|n| *n > 0), |el, count| {
-                    el.child(div().text_xs().text_color(muted).child(count.to_string()))
-                }),
+                .justify_center()
+                .text_xs()
+                .font_bold()
+                .child("R"),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .font_medium()
+                .truncate()
+                .child("Review Desk"),
+        )
+        .child(
+            Button::new("open-commands")
+                .ghost()
+                .small()
+                .icon(IconName::Search)
+                .tooltip_with_action("Search and run commands", &ShowCommands, Some(KEY_CONTEXT))
+                .on_click(act(desk, open_commands)),
         )
 }
 
-fn short_repo(full: &str) -> String {
-    full.rsplit_once('/')
-        .map(|(_, name)| name.to_string())
-        .unwrap_or_else(|| full.to_string())
+struct NavRow {
+    id: SharedString,
+    icon: IconName,
+    label: SharedString,
+    hint: SharedString,
+    action: Option<&'static dyn Action>,
+    selected: bool,
+    count: usize,
+}
+
+fn nav_row(
+    row: NavRow,
+    desk: &Desk,
+    open: impl Fn(&mut ReviewDesk, &mut Context<ReviewDesk>) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let hover = hovered(cx);
+    let muted = cx.theme().muted_foreground;
+    h_flex()
+        .id(row.id)
+        .role(Role::Button)
+        .aria_label(row.label.clone())
+        .flex_none()
+        .w_full()
+        .h(px(28.))
+        .px_2()
+        .gap_2()
+        .items_center()
+        .rounded_md()
+        .cursor_pointer()
+        .when(row.selected, |el| el.bg(selected(cx)))
+        .when(!row.selected, |el| el.hover(move |el| el.bg(hover)))
+        // It would cover the next row right after a click.
+        .when(!row.selected, |el| {
+            el.tooltip({
+                use gpui_kit::component::tooltip::Tooltip;
+                let (hint, action) = (row.hint, row.action);
+                move |window, cx| {
+                    let tooltip = Tooltip::new(hint.clone());
+                    match action {
+                        Some(action) => tooltip.action(action, Some(KEY_CONTEXT)),
+                        None => tooltip,
+                    }
+                    .build(window, cx)
+                }
+            })
+        })
+        .on_click(act(desk, move |desk, _, cx| open(desk, cx)))
+        .child(
+            Icon::new(row.icon)
+                .xsmall()
+                .when(!row.selected, |icon| icon.text_color(muted)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .truncate()
+                .child(row.label),
+        )
+        .when(row.count > 0, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(row.count.to_string()),
+            )
+        })
+        .into_any_element()
 }

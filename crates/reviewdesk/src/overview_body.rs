@@ -1,14 +1,16 @@
 //! Split a PR description into markdown runs and HTML `<details>` blocks,
-//! then compose a single Overview markdown document for virtualized scrolling.
+//! then flatten what is open into rows for the virtualized Overview list.
 
-use reviewdesk_core::CodeownersRule;
-
-pub const DETAILS_FENCE_LANG: &str = "reviewdesk-details";
+use gpui_kit::SharedString;
 
 /// Bodies at or above this nested character count are not inlined on first
 /// paint when the Provider marks `<details open>`, so Renovate-sized release
-/// notes stay out of the composed markdown until the reviewer toggles open.
+/// notes stay out of the Overview until the reviewer toggles them open.
 pub const HEAVY_DETAILS_BODY_MIN_CHARS: usize = 1024;
+
+/// Target size of one markdown row. `TextView` parses up to 4 KB before its
+/// first layout, so a smaller row paints at its real height straight away.
+const ROW_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BodySegment {
@@ -24,12 +26,29 @@ pub struct DetailsBlock {
     pub segments: Vec<BodySegment>,
 }
 
+/// One row of the Overview list.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DetailsFence {
-    pub id: usize,
-    pub open: bool,
-    pub default_open: bool,
-    pub summary: String,
+pub enum OverviewRow {
+    /// Title and status, above the description.
+    Header,
+    NoDescription,
+    Markdown {
+        /// Stable while other sections open and close.
+        id: SharedString,
+        text: SharedString,
+        /// Continues the previous row's list, so it needs no paragraph gap.
+        continues_list: bool,
+        depth: usize,
+    },
+    Details {
+        id: usize,
+        summary: SharedString,
+        open: bool,
+        depth: usize,
+    },
+    CodeownersHeading,
+    /// Index into the pull request's matched CODEOWNERS rules.
+    CodeownersRule(usize),
 }
 
 /// Parse `source` into markdown segments and nested `<details>` blocks.
@@ -41,69 +60,183 @@ pub fn parse_body_segments(source: &str) -> Vec<BodySegment> {
     parse_segments(source, &mut next_id)
 }
 
-/// Inputs for [`compose_overview_markdown`].
-pub struct OverviewMarkdownInput<'a> {
-    pub title: &'a str,
-    pub author: &'a str,
-    pub is_draft: bool,
-    pub web_url: &'a str,
-    pub labels: &'a str,
-    pub reviewers: &'a str,
-    pub body: &'a str,
-    pub segments: &'a [BodySegment],
-    pub is_open: &'a dyn Fn(&DetailsBlock) -> bool,
-    pub codeowners_rules: &'a [CodeownersRule],
+/// `body` with one task checked or not. `text` is the row that shows the task
+/// and `marker` is where its `[ ]` is in there. `None` when the row could be in
+/// more than one place of the body.
+pub fn with_task(
+    body: &str,
+    text: &str,
+    marker: std::ops::Range<usize>,
+    checked: bool,
+) -> Option<String> {
+    // A split row can end in link definitions from further down.
+    let at = [text, text.get(..marker.end)?]
+        .into_iter()
+        .find_map(|part| {
+            let mut places = body.match_indices(part);
+            let (at, _) = places.next()?;
+            places.next().is_none().then_some(at)
+        })?;
+    let mut body = body.to_string();
+    let mark = if checked { "[x]" } else { "[ ]" };
+    body.replace_range(at + marker.start..at + marker.end, mark);
+    Some(body)
 }
 
-/// Build the full Overview markdown, including title/meta and details fences.
-pub fn compose_overview_markdown(input: OverviewMarkdownInput<'_>) -> String {
-    let mut out = String::new();
-    out.push_str("# ");
-    out.push_str(input.title.trim());
-    out.push_str("\n\n");
-    out.push_str(input.author.trim());
-    out.push_str(" · ");
-    out.push_str(if input.is_draft { "Draft" } else { "Ready" });
-    out.push_str(" · ");
-    out.push_str(input.web_url.trim());
-    out.push_str("\n\n");
-    out.push_str("Labels: ");
-    out.push_str(input.labels);
-    out.push_str("\n\n");
-    out.push_str("Reviewers: ");
-    out.push_str(input.reviewers);
-    out.push_str("\n\n");
-    if input.body.trim().is_empty() {
-        out.push_str("No description.");
-        return out;
-    }
-    out.push_str(&compose_body_segments(input.segments, input.is_open));
-    out.push_str(&compose_codeowners_section(input.codeowners_rules));
-    out
+/// Whether two descriptions only differ in which tasks are checked.
+pub fn same_but_for_tasks(a: &str, b: &str) -> bool {
+    let unchecked = |text: &str| text.replace("[x]", "[ ]").replace("[X]", "[ ]");
+    unchecked(a) == unchecked(b)
 }
 
-/// Markdown block for matched CODEOWNERS rules (after the description).
-pub fn compose_codeowners_section(rules: &[CodeownersRule]) -> String {
-    if rules.is_empty() {
-        return String::new();
+/// Flattens the open parts of a description, with the header above it and the
+/// matched CODEOWNERS rules below.
+pub fn overview_rows(
+    segments: &[BodySegment],
+    is_open: &dyn Fn(&DetailsBlock) -> bool,
+    codeowners_rules: usize,
+) -> Vec<OverviewRow> {
+    let mut rows = vec![OverviewRow::Header];
+    push_segment_rows(segments, "body", 0, is_open, &mut rows);
+    if rows.len() == 1 {
+        rows.push(OverviewRow::NoDescription);
     }
-    let mut out = String::from("\n\n## CODEOWNERS\n\n");
-    for rule in rules {
-        out.push_str("- `");
-        out.push_str(rule.pattern.trim());
-        out.push_str("` → ");
-        out.push_str(&rule.owners.join(", "));
-        if !rule.matched_paths.is_empty() {
-            out.push_str(" (");
-            out.push_str(&rule.matched_paths.join(", "));
-            out.push(')');
+    if codeowners_rules > 0 {
+        rows.push(OverviewRow::CodeownersHeading);
+        rows.extend((0..codeowners_rules).map(OverviewRow::CodeownersRule));
+    }
+    rows
+}
+
+fn push_segment_rows(
+    segments: &[BodySegment],
+    parent: &str,
+    depth: usize,
+    is_open: &dyn Fn(&DetailsBlock) -> bool,
+    rows: &mut Vec<OverviewRow>,
+) {
+    for (segment_ix, segment) in segments.iter().enumerate() {
+        match segment {
+            BodySegment::Markdown(markdown) => {
+                let chunks = split_markdown(markdown.trim());
+                rows.extend(chunks.into_iter().enumerate().map(|(ix, chunk)| {
+                    OverviewRow::Markdown {
+                        id: format!("{parent}-{segment_ix}-{ix}").into(),
+                        text: chunk.text.into(),
+                        continues_list: chunk.continues_list,
+                        depth,
+                    }
+                }));
+            }
+            BodySegment::Details(block) => {
+                let open = is_open(block);
+                let summary = if block.summary.is_empty() {
+                    "Details".into()
+                } else {
+                    block.summary.replace('\n', " ").into()
+                };
+                rows.push(OverviewRow::Details {
+                    id: block.id,
+                    summary,
+                    open,
+                    depth,
+                });
+                if open {
+                    let parent = format!("details-{}", block.id);
+                    push_segment_rows(&block.segments, &parent, depth + 1, is_open, rows);
+                }
+            }
         }
-        out.push('\n');
     }
-    out
 }
 
-/// Collect ids of details blocks that compose as open, in ascending order.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MarkdownChunk {
+    pub text: String,
+    continues_list: bool,
+}
+
+/// Splits long markdown between blocks, and between items of a top-level list.
+///
+/// Every chunk gets the link reference definitions, since any may use them.
+pub(crate) fn split_markdown(markdown: &str) -> Vec<MarkdownChunk> {
+    if markdown.is_empty() {
+        return Vec::new();
+    }
+    if markdown.len() <= ROW_BYTES {
+        return vec![MarkdownChunk {
+            text: markdown.into(),
+            continues_list: false,
+        }];
+    }
+
+    let mut chunks: Vec<MarkdownChunk> = Vec::new();
+    let mut definitions = String::new();
+    let mut text = String::new();
+    let mut continues_list = false;
+    let mut fence: Option<&str> = None;
+    let mut after_blank = false;
+    for line in markdown.split_inclusive('\n') {
+        let starts_item = starts_list_item(line);
+        let starts_block = after_blank && !line.starts_with([' ', '\t', '\n', '\r']);
+        if fence.is_none() && text.len() >= ROW_BYTES && (starts_block || starts_item) {
+            chunks.push(MarkdownChunk {
+                text: std::mem::take(&mut text),
+                continues_list,
+            });
+            continues_list = starts_item && !after_blank;
+        }
+        fence = match (fence, fence_marker(line)) {
+            (None, marker) => marker,
+            (Some(open), Some(marker)) if marker.starts_with(open) => None,
+            (open, _) => open,
+        };
+        if fence.is_none() && is_link_definition(line) {
+            definitions.push_str(line);
+        }
+        text.push_str(line);
+        after_blank = line.trim().is_empty();
+    }
+    chunks.push(MarkdownChunk {
+        text,
+        continues_list,
+    });
+    if !definitions.is_empty() {
+        for chunk in &mut chunks {
+            chunk.text = format!("{}\n\n{definitions}", chunk.text.trim_end());
+        }
+    }
+    chunks
+}
+
+fn starts_list_item(line: &str) -> bool {
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    let marker = &line[digits..];
+    let bullets: &[&str] = if digits == 0 {
+        &["- ", "* ", "+ "]
+    } else {
+        &[". ", ") "]
+    };
+    bullets.iter().any(|bullet| marker.starts_with(bullet))
+}
+
+/// The backticks or tildes that open or close a code fence on this line.
+fn fence_marker(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let mark = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+    let length = line.chars().take_while(|c| *c == mark).count();
+    (length >= 3).then(|| &line[..length])
+}
+
+fn is_link_definition(line: &str) -> bool {
+    line.starts_with('[')
+        && !line.starts_with("[^")
+        && line
+            .find("]:")
+            .is_some_and(|end| !line[..end].contains("]("))
+}
+
+/// Ids of details blocks that are open, in ascending order.
 pub fn open_details_ids(
     segments: &[BodySegment],
     is_open: &dyn Fn(&DetailsBlock) -> bool,
@@ -130,7 +263,7 @@ fn collect_open_details_ids(
     }
 }
 
-/// Whether a details block should compose as open (inline body after the fence).
+/// Whether a details block should show as open.
 ///
 /// `user_override` is `Some` when the reviewer has toggled this block in the UI.
 /// Provider `<details open>` with a heavy nested body stays closed until toggled.
@@ -153,97 +286,6 @@ fn details_body_char_count(block: &DetailsBlock) -> usize {
             BodySegment::Details(nested) => details_body_char_count(nested),
         })
         .sum()
-}
-
-/// Compose body segments. Open details emit a toggle fence, then their body as
-/// normal markdown so TextView can virtualize those blocks while scrolling.
-pub fn compose_body_segments(
-    segments: &[BodySegment],
-    is_open: &dyn Fn(&DetailsBlock) -> bool,
-) -> String {
-    let mut out = String::new();
-    for segment in segments {
-        match segment {
-            BodySegment::Markdown(markdown) => {
-                let trimmed = markdown.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if !out.is_empty() {
-                    out.push_str("\n\n");
-                }
-                out.push_str(trimmed);
-            }
-            BodySegment::Details(block) => {
-                let open = is_open(block);
-                if !out.is_empty() {
-                    out.push_str("\n\n");
-                }
-                out.push_str(&emit_details_fence(block, open));
-                if !open {
-                    continue;
-                }
-                let nested = compose_body_segments(&block.segments, is_open);
-                if nested.is_empty() {
-                    continue;
-                }
-                out.push_str("\n\n");
-                out.push_str(&nested);
-            }
-        }
-    }
-    out
-}
-
-pub fn parse_details_fence(
-    lang: Option<&str>,
-    meta: Option<&str>,
-    value: &str,
-) -> Option<DetailsFence> {
-    if lang != Some(DETAILS_FENCE_LANG) {
-        return None;
-    }
-    let meta = meta?.trim();
-    let mut parts = meta.split_whitespace();
-    let id = parts.next()?.parse().ok()?;
-    let open = match parts.next()? {
-        "open" => true,
-        "closed" => false,
-        _ => return None,
-    };
-    let default_open = match parts.next()? {
-        "1" | "true" | "open" => true,
-        "0" | "false" | "closed" => false,
-        _ => return None,
-    };
-    let summary = value.lines().next().unwrap_or("").trim();
-    let summary = if summary.is_empty() {
-        "Details".to_string()
-    } else {
-        summary.to_string()
-    };
-    Some(DetailsFence {
-        id,
-        open,
-        default_open,
-        summary,
-    })
-}
-
-fn emit_details_fence(block: &DetailsBlock, open: bool) -> String {
-    let summary = if block.summary.is_empty() {
-        "Details"
-    } else {
-        block.summary.as_str()
-    };
-    let summary = summary.replace('\n', " ");
-    let state = if open { "open" } else { "closed" };
-    let default_open = if block.default_open { "1" } else { "0" };
-    // 4-backtick fence so summaries with triple backticks cannot break out.
-    format!(
-        "````{DETAILS_FENCE_LANG} {} {state} {default_open}\n{summary}\n````",
-        block.id
-    )
 }
 
 fn parse_segments(source: &str, next_id: &mut usize) -> Vec<BodySegment> {
@@ -452,6 +494,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_task_changes_only_where_its_row_is_certain() {
+        let body = "intro\r\n\r\n- [ ] one\r\n- [x] two\r\n";
+        let text = body.trim();
+        let marker = |mark| {
+            let at = text.find(mark).unwrap() + 2;
+            at..at + 3
+        };
+        let checked = with_task(body, text, marker("- [ ] one"), true).unwrap();
+        assert_eq!(checked, "intro\r\n\r\n- [x] one\r\n- [x] two\r\n");
+        assert!(same_but_for_tasks(body, &checked));
+        let cleared = with_task(body, text, marker("- [x] two"), false).unwrap();
+        assert_eq!(cleared, "intro\r\n\r\n- [ ] one\r\n- [ ] two\r\n");
+        assert_eq!(with_task("- [ ] a\n\n- [ ] a", "- [ ] a", 2..5, true), None);
+    }
+
+    #[test]
     fn plain_markdown_is_one_segment() {
         let segments = parse_body_segments("## Hello\n\nWorld");
         assert_eq!(
@@ -518,56 +576,98 @@ after
         assert_eq!(details.summary, "pkg name");
     }
 
-    #[test]
-    fn compose_emits_fence_and_inlines_open_body() {
-        let segments = parse_body_segments(
-            "intro\n\n<details>\n<summary>closed</summary>\nhidden\n</details>\n\n<details open>\n<summary>open one</summary>\nvisible\n</details>\n",
-        );
-        let open = |block: &DetailsBlock| block.default_open;
-        let composed = compose_body_segments(&segments, &open);
-        assert!(composed.contains("intro"));
-        assert!(composed.contains("````reviewdesk-details 0 closed 0\nclosed\n````"));
-        assert!(composed.contains("````reviewdesk-details 1 open 1\nopen one\n````"));
-        assert!(composed.contains("visible"));
-        assert!(!composed.contains("hidden"));
+    fn rows(source: &str, user_override: Option<bool>) -> Vec<OverviewRow> {
+        let segments = parse_body_segments(source);
+        overview_rows(
+            &segments,
+            &|block| details_effective_open(block, user_override),
+            0,
+        )
+    }
 
-        let fence =
-            parse_details_fence(Some(DETAILS_FENCE_LANG), Some("1 open 1"), "open one").unwrap();
+    fn details_open(rows: &[OverviewRow]) -> Vec<(&str, bool)> {
+        rows.iter()
+            .filter_map(|row| match row {
+                OverviewRow::Details { summary, open, .. } => Some((summary.as_str(), *open)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn text(rows: &[OverviewRow]) -> String {
+        rows.iter()
+            .filter_map(|row| match row {
+                OverviewRow::Markdown { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rows_list_toggles_and_only_open_bodies() {
+        let rows = rows(
+            "intro\n\n<details>\n<summary>closed</summary>\nhidden\n</details>\n\n<details open>\n<summary>open one</summary>\nvisible\n</details>\n",
+            None,
+        );
+        assert_eq!(rows[0], OverviewRow::Header);
+        assert_eq!(details_open(&rows), [("closed", false), ("open one", true)]);
+        assert_eq!(text(&rows), "introvisible");
+    }
+
+    #[test]
+    fn empty_description_says_so_and_rules_follow() {
         assert_eq!(
-            fence,
-            DetailsFence {
-                id: 1,
-                open: true,
-                default_open: true,
-                summary: "open one".into(),
-            }
+            overview_rows(&[], &|_| false, 1),
+            [
+                OverviewRow::Header,
+                OverviewRow::NoDescription,
+                OverviewRow::CodeownersHeading,
+                OverviewRow::CodeownersRule(0),
+            ]
         );
     }
 
     #[test]
-    fn compose_caps_provider_open_when_body_is_heavy() {
-        let heavy_body = "x".repeat(super::HEAVY_DETAILS_BODY_MIN_CHARS + 1);
+    fn long_lists_split_between_items_and_keep_every_line() {
+        let source: String = (0..300).map(|ix| format!("- change {ix}\n")).collect();
+        let chunks = split_markdown(source.trim());
+        assert!(chunks.len() > 1);
+        assert!(!chunks[0].continues_list);
+        assert!(chunks[1..].iter().all(|c| c.continues_list));
+        assert!(chunks.iter().all(|c| c.text.starts_with("- change")));
+        let joined: String = chunks.into_iter().map(|c| c.text).collect();
+        assert_eq!(joined, source.trim());
+    }
+
+    #[test]
+    fn code_fences_never_split_and_link_definitions_reach_every_row() {
+        let code = "- not a list item\n\n".repeat(300);
+        let source = format!("```text\n{code}```\n\nAfter [one].\n\n[one]: https://a.test\n");
+        let chunks = split_markdown(&source);
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks[0].text.contains("```\n\n[one]: https://a.test"));
+        assert!(chunks[1].text.starts_with("After [one]."));
+    }
+
+    #[test]
+    fn heavy_provider_open_body_stays_closed_until_opened() {
+        let heavy_body = "x".repeat(HEAVY_DETAILS_BODY_MIN_CHARS + 1);
         let source = format!(
             "<details open>\n<summary>Renovate release notes</summary>\n\n{heavy_body}\n</details>"
         );
-        let segments = parse_body_segments(&source);
-        let composed = compose_body_segments(&segments, &|block| {
-            super::details_effective_open(block, None)
-        });
-        assert!(composed.contains("Renovate release notes"));
-        assert!(composed.contains("````reviewdesk-details 0 closed 1"));
-        assert!(!composed.contains(&heavy_body));
+        let closed = rows(&source, None);
+        assert_eq!(details_open(&closed), [("Renovate release notes", false)]);
+        assert!(text(&closed).is_empty());
+
+        let opened = rows(&source, Some(true));
+        assert_eq!(details_open(&opened), [("Renovate release notes", true)]);
+        assert_eq!(text(&opened), heavy_body);
     }
 
     #[test]
-    fn compose_inlines_provider_open_when_body_is_light() {
+    fn light_provider_open_body_shows() {
         let source = "<details open>\n<summary>small</summary>\n\nshort body\n</details>";
-        let segments = parse_body_segments(source);
-        let composed = compose_body_segments(&segments, &|block| {
-            super::details_effective_open(block, None)
-        });
-        assert!(composed.contains("````reviewdesk-details 0 open 1\nsmall\n````"));
-        assert!(composed.contains("short body"));
+        assert_eq!(text(&rows(source, None)), "short body");
     }
 
     #[test]
@@ -575,20 +675,7 @@ after
         let segments = parse_body_segments(
             "<details open>\n<summary>outer</summary>\n<details>\n<summary>inner closed</summary>\nx\n</details>\n</details>\n\n<details open>\n<summary>second</summary>\ny\n</details>",
         );
-        let ids = super::open_details_ids(&segments, &|block| block.default_open);
+        let ids = open_details_ids(&segments, &|block| block.default_open);
         assert_eq!(ids, vec![0, 2]);
-    }
-
-    #[test]
-    fn compose_inlines_heavy_body_after_reviewer_opens() {
-        let heavy_body = "y".repeat(super::HEAVY_DETAILS_BODY_MIN_CHARS + 1);
-        let source =
-            format!("<details open>\n<summary>notes</summary>\n\n{heavy_body}\n</details>");
-        let segments = parse_body_segments(&source);
-        let composed = compose_body_segments(&segments, &|block| {
-            super::details_effective_open(block, Some(true))
-        });
-        assert!(composed.contains("````reviewdesk-details 0 open 1"));
-        assert!(composed.contains(&heavy_body));
     }
 }

@@ -1,1064 +1,728 @@
-use std::collections::HashSet;
+//! Pull requests list: views across the top, filters below, then grouped rows.
+
+use std::ops::Range;
 use std::sync::Arc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    scroll::Scrollbar,
-    spinner::Spinner,
+    menu::{DropdownMenu as _, PopupMenuItem},
+    tab::{Tab, TabBar},
     v_flex,
 };
 use gpui_kit::{
-    App, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, WeakEntity, div,
-    prelude::FluentBuilder as _, px, uniform_list,
+    AnyElement, App, Bounds, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Point, ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _,
+    UniformListDecoration, Window, div, prelude::FluentBuilder as _, px, uniform_list,
 };
 use reviewdesk_core::{
-    DraftFilter, PullRequestListRow, PullRequestsEmptyKind, ReviewState, UpdatedWithin,
-    VIEW_ID_ALL_PRS, review_state_label, visible_list_rows,
+    PullRequestListItem, PullRequestListRow, PullRequestListSort, PullRequestsEmptyKind,
+    SortDirection, ViewGroupBy, ViewId, review_state_label,
 };
 
 use crate::app::ReviewDesk;
-use crate::review_session::{Intent, LoadState, SessionView};
-
-const LIST_ROW_BASE_PL: f32 = 16.;
-const LIST_NEST_STEP: f32 = 20.;
-
-fn list_row_pl(depth: u8) -> f32 {
-    LIST_ROW_BASE_PL + LIST_NEST_STEP * f32::from(depth)
-}
-
-pub(crate) struct PullRequestsListChrome<'a> {
-    pub scroll: &'a UniformListScrollHandle,
-    pub collapsed_groups: &'a HashSet<String>,
-    pub filter_menu_open: bool,
-}
+use crate::commands::{KEY_CONTEXT, Refresh, ShowFilters, ShowViews};
+use crate::messages::{repo_and_number, short_age, short_repo};
+use crate::pull_requests_pane::PullRequestsPaneView;
+use crate::review_session::{Intent, LineCounts, LoadState, SessionView};
+use crate::ui::check_rollup::{checks_icon, conflicts_icon};
+use crate::ui::common::{
+    Desk, act, avatar, disclosure, drafts_pill, empty, failed, hint, hovered, label_pill, list_row,
+    loading, muted, raised, remove_button, review_state_icon, scrolling, send, title_line,
+};
+use crate::ui::files::short_line_counts;
+use crate::ui::list_filters::{GROUPINGS, filter_chips};
+use crate::ui::picker::{Choice, confirm, open_filters, open_text_prompt};
 
 pub(crate) fn render_pull_requests(
+    desk: &mut ReviewDesk,
     view: &SessionView,
-    chrome: PullRequestsListChrome<'_>,
-    entity: WeakEntity<ReviewDesk>,
+    window: &Window,
     cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    let pull_requests_scroll = chrome.scroll;
-    let collapsed_groups = chrome.collapsed_groups;
+) -> AnyElement {
     let pane = &view.pull_requests_pane;
-
+    let wide = window.viewport_size().width >= px(1100.);
     v_flex()
         .size_full()
         .min_h_0()
-        .child(render_view_tabs(pane, entity.clone(), cx))
-        .child(render_linear_filter_display(
-            pane,
-            chrome.filter_menu_open,
-            entity.clone(),
-            cx,
-        ))
-        .child(render_list_body(
-            view,
-            pull_requests_scroll,
-            collapsed_groups,
-            entity,
-            cx,
-        ))
-}
-
-fn render_view_tabs(
-    pane: &crate::pull_requests_pane::PullRequestsPaneView,
-    entity: WeakEntity<ReviewDesk>,
-    cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    let mut tabs = h_flex()
-        .w_full()
-        .px_4()
-        .pt_2()
-        .gap_0()
-        .items_end()
-        .border_b_1()
-        .border_color(cx.theme().border);
-
-    for view in pane.views.iter() {
-        let active = pane.active_view_id.as_ref() == Some(&view.id);
-        let id = view.id.clone();
-        tabs = tabs.child(
-            div()
-                .id(SharedString::from(format!("view-tab-{}", view.id.as_str())))
-                .px_3()
-                .pb(px(8.))
-                .pt(px(4.))
-                .cursor_pointer()
-                .border_b_2()
-                .border_color(if active {
-                    cx.theme().foreground
-                } else {
-                    cx.theme().border.opacity(0.)
-                })
-                .on_click({
-                    let entity = entity.clone();
-                    move |_, _, cx| {
-                        let id = id.clone();
-                        let _ = entity.update(cx, |this, cx| {
-                            this.dispatch(Intent::SelectView(id), cx);
-                        });
-                    }
-                })
-                .child(
-                    div()
-                        .text_sm()
-                        .font_medium()
-                        .text_color(if active {
-                            cx.theme().foreground
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                        .child(view.name.clone()),
-                ),
-        );
-    }
-
-    tabs.child(div().flex_1()).when(pane.view_dirty, |el| {
-        el.child(
-            h_flex()
-                .gap_1()
-                .pb(px(6.))
-                .child(
-                    Button::new("view-save")
-                        .ghost()
-                        .xsmall()
-                        .label("Save")
-                        .on_click({
-                            let entity = entity.clone();
-                            move |_, _, cx| {
-                                let _ = entity.update(cx, |this, cx| {
-                                    this.dispatch(Intent::SaveActiveView, cx);
-                                });
-                            }
-                        }),
-                )
-                .child(
-                    Button::new("view-discard")
-                        .ghost()
-                        .xsmall()
-                        .label("Discard")
-                        .on_click({
-                            let entity = entity.clone();
-                            move |_, _, cx| {
-                                let _ = entity.update(cx, |this, cx| {
-                                    this.dispatch(Intent::DiscardViewEdits, cx);
-                                });
-                            }
-                        }),
-                ),
-        )
-    })
-}
-
-/// Linear Filter row: Filter + composed chips + Clear + Display (#71 @ cb0f2c3).
-fn render_linear_filter_display(
-    pane: &crate::pull_requests_pane::PullRequestsPaneView,
-    filter_menu_open: bool,
-    entity: WeakEntity<ReviewDesk>,
-    cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    let filter = &pane.working_filter;
-    let active_id = pane.active_view_id.as_ref().map(|id| id.as_str());
-    let is_all_prs = active_id == Some(VIEW_ID_ALL_PRS);
-    let view_name = pane.active_view_name.clone();
-
-    let mut row = h_flex()
-        .w_full()
-        .px_4()
-        .py_2()
-        .items_center()
-        .gap_2()
-        .child(
-            h_flex()
-                .id("filter-toggle")
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py(px(4.))
-                .rounded_md()
-                .cursor_pointer()
-                .when(filter_menu_open, |el| {
-                    el.bg(cx.theme().secondary.opacity(0.55))
-                })
-                .hover(|style| style.bg(cx.theme().secondary.opacity(0.5)))
-                .on_click({
-                    let entity = entity.clone();
-                    move |_, _, cx| {
-                        let _ = entity.update(cx, |this, cx| {
-                            this.toggle_filter_menu(cx);
-                        });
-                    }
-                })
-                .child(
-                    Icon::new(IconName::Menu)
-                        .xsmall()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Filter"),
-                ),
-        );
-
-    if let Some(name) = view_name.as_deref().filter(|_| !is_all_prs) {
-        row = row.child(linear_filter_chip(
-            "view",
-            "View",
-            "is",
-            name,
-            None,
-            "clear",
-            entity.clone(),
-            cx,
-        ));
-    }
-
-    if let Some(repo) = pane.repo_scope.as_ref() {
-        let short = short_repo_name(repo);
-        row = row.child(linear_filter_chip(
-            "repo",
-            "Repository",
-            "is",
-            &short,
-            Some(IconName::Github),
-            "repo",
-            entity.clone(),
-            cx,
-        ));
-    }
-
-    if filter.i_am_reviewer {
-        row = row.child(linear_filter_chip(
-            "reviewer",
-            "I am reviewer",
-            "is",
-            "me",
-            Some(IconName::Eye),
-            "reviewer",
-            entity.clone(),
-            cx,
-        ));
-    }
-    if filter.i_am_author {
-        row = row.child(linear_filter_chip(
-            "author",
-            "Author",
-            "is",
-            "me",
-            Some(IconName::User),
-            "author",
-            entity.clone(),
-            cx,
-        ));
-    }
-    if filter.drafts != DraftFilter::All {
-        let value = match filter.drafts {
-            DraftFilter::ReadyOnly => "Ready",
-            DraftFilter::DraftsOnly => "Draft",
-            DraftFilter::All => "All",
-        };
-        row = row.child(linear_filter_chip(
-            "draft",
-            "Draft",
-            "is",
-            value,
-            Some(IconName::Square),
-            "draft",
-            entity.clone(),
-            cx,
-        ));
-    }
-    if filter.updated_within != UpdatedWithin::Any {
-        let value = match filter.updated_within {
-            UpdatedWithin::Last24h => "24h",
-            UpdatedWithin::Last7d => "7d",
-            UpdatedWithin::Last30d => "30d",
-            UpdatedWithin::Any => "any",
-        };
-        row = row.child(linear_filter_chip(
-            "updated",
-            "Updated",
-            "is",
-            value,
-            Some(IconName::Calendar),
-            "updated",
-            entity.clone(),
-            cx,
-        ));
-    }
-    if filter.review_states.contains(&ReviewState::Pending) {
-        row = row.child(linear_filter_chip(
-            "status",
-            "Status",
-            "is any of",
-            "Review required",
-            Some(IconName::LoaderCircle),
-            "status",
-            entity.clone(),
-            cx,
-        ));
-    }
-
-    let has_chips = !is_all_prs
-        || pane.repo_scope.is_some()
-        || filter.i_am_author
-        || filter.i_am_reviewer
-        || filter.drafts != DraftFilter::All
-        || filter.updated_within != UpdatedWithin::Any
-        || !filter.review_states.is_empty();
-
-    if has_chips {
-        row = row.child(
-            div()
-                .id("clear-filters")
-                .px_2()
-                .py(px(4.))
-                .rounded_md()
-                .cursor_pointer()
-                .hover(|style| style.bg(cx.theme().secondary.opacity(0.45)))
-                .on_click({
-                    let entity = entity.clone();
-                    move |_, _, cx| {
-                        let _ = entity.update(cx, |this, cx| {
-                            this.dispatch(Intent::ClearListFilters, cx);
-                        });
-                    }
-                })
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Clear filters"),
-                ),
-        );
-    }
-
-    row = row.child(div().flex_1()).child(
-        h_flex()
-            .items_center()
-            .gap_1()
-            .px_2()
-            .py(px(4.))
-            .rounded_md()
-            .child(
-                Icon::new(IconName::Settings2)
-                    .xsmall()
-                    .text_color(cx.theme().muted_foreground),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Display"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("· {}", pane.group_by_label)),
-            ),
-    );
-
-    let mut bar = v_flex()
-        .w_full()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(row);
-
-    if filter_menu_open {
-        bar = bar.child(render_filter_dimension_menu(entity, cx));
-    }
-
-    bar
-}
-
-fn render_filter_dimension_menu(
-    entity: WeakEntity<ReviewDesk>,
-    cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    const DIMENSIONS: &[(&str, IconName, &str)] = &[
-        ("Status", IconName::CircleCheck, "status"),
-        ("Repository", IconName::Github, "repo"),
-        ("Author", IconName::User, "author"),
-        ("Draft", IconName::Square, "draft"),
-        ("I am reviewer", IconName::Eye, "reviewer"),
-        ("Updated", IconName::Calendar, "updated"),
-    ];
-    let mut menu = h_flex()
-        .w_full()
-        .px_4()
-        .pb_2()
-        .gap_1()
-        .items_center()
+        .child(render_views(desk, pane, window.viewport_size().width, cx))
+        .child(render_filters(pane, cx))
         .child(
             div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child("Filter by"),
-        );
-    for (label, icon, key) in DIMENSIONS {
-        let entity = entity.clone();
-        let key = *key;
-        menu = menu.child(
-            h_flex()
-                .id(SharedString::from(format!("dim-{key}")))
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py(px(4.))
-                .rounded_md()
-                .border_1()
-                .border_color(cx.theme().border)
-                .cursor_pointer()
-                .hover(|style| style.bg(cx.theme().secondary.opacity(0.45)))
-                .on_click(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| match key {
-                        "author" => this.dispatch(Intent::ToggleWorkingFilterAuthor, cx),
-                        "reviewer" => this.dispatch(Intent::ToggleWorkingFilterReviewer, cx),
-                        "draft" => this.dispatch(Intent::CycleWorkingFilterDrafts, cx),
-                        "updated" => this.dispatch(Intent::CycleWorkingFilterUpdatedWithin, cx),
-                        "status" => this.dispatch(
-                            Intent::ToggleWorkingFilterReviewState {
-                                state: ReviewState::Pending,
-                            },
-                            cx,
-                        ),
-                        _ => {}
-                    });
-                })
-                .child(
-                    Icon::new(icon.clone())
-                        .xsmall()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().foreground)
-                        .child(*label),
-                ),
-        );
-    }
-    menu
-}
-
-/// Linear composed filter chip: `Status` `is any of` [icon] `value` ×
-#[allow(clippy::too_many_arguments)]
-fn linear_filter_chip(
-    id: &str,
-    field: &str,
-    op: &str,
-    value: &str,
-    value_icon: Option<IconName>,
-    dismiss_key: &'static str,
-    entity: WeakEntity<ReviewDesk>,
-    cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    let field = field.to_string();
-    let op = op.to_string();
-    let value = value.to_string();
-    h_flex()
-        .id(SharedString::from(format!("fchip-{id}")))
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py(px(3.))
-        .rounded_md()
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().secondary.opacity(0.35))
-        .child(
-            div()
-                .text_xs()
-                .font_medium()
-                .text_color(cx.theme().muted_foreground)
-                .child(field),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(op),
-        )
-        .when_some(value_icon, |el, icon| {
-            el.child(Icon::new(icon).xsmall().text_color(cx.theme().foreground))
-        })
-        .child(
-            div()
-                .text_xs()
-                .font_medium()
-                .text_color(cx.theme().foreground)
-                .child(value),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("fchip-x-{id}")))
-                .cursor_pointer()
-                .px_1()
-                .on_click(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| match dismiss_key {
-                        "clear" => this.dispatch(Intent::ClearListFilters, cx),
-                        "repo" => this.dispatch(Intent::SetRepoScope { repo: None }, cx),
-                        "author" => this.dispatch(Intent::ToggleWorkingFilterAuthor, cx),
-                        "reviewer" => this.dispatch(Intent::ToggleWorkingFilterReviewer, cx),
-                        "draft" => this.dispatch(Intent::CycleWorkingFilterDrafts, cx),
-                        "updated" => this.dispatch(Intent::CycleWorkingFilterUpdatedWithin, cx),
-                        "status" => this.dispatch(
-                            Intent::ToggleWorkingFilterReviewState {
-                                state: ReviewState::Pending,
-                            },
-                            cx,
-                        ),
-                        _ => {}
-                    });
-                })
-                .child(
-                    Icon::new(IconName::Close)
-                        .xsmall()
-                        .text_color(cx.theme().muted_foreground),
-                ),
-        )
-}
-
-fn render_list_body(
-    view: &SessionView,
-    pull_requests_scroll: &UniformListScrollHandle,
-    collapsed_groups: &HashSet<String>,
-    entity: WeakEntity<ReviewDesk>,
-    cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    let pane = &view.pull_requests_pane;
-
-    match &pane.cache {
-        LoadState::Idle | LoadState::Loading => v_flex()
-            .flex_1()
-            .min_h_0()
-            .items_center()
-            .justify_center()
-            .gap_2()
-            .child(Spinner::new().small())
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Loading pull requests…"),
-            )
-            .into_any_element(),
-        LoadState::Error(error) => {
-            let message = error.to_string();
-            v_flex()
                 .flex_1()
                 .min_h_0()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .px_4()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_center()
-                        .text_color(cx.theme().danger)
-                        .child(message),
-                )
-                .child(
-                    Button::new("pull-requests-retry")
-                        .outline()
-                        .small()
-                        .label("Retry")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dispatch(Intent::RefreshPullRequests, cx);
-                        })),
-                )
-                .into_any_element()
+                .w_full()
+                .v_flex()
+                .child(render_list(desk, pane, wide, cx)),
+        )
+        .into_any_element()
+}
+
+fn render_views(
+    desk: &mut ReviewDesk,
+    pane: &PullRequestsPaneView,
+    width: Pixels,
+    cx: &mut Context<ReviewDesk>,
+) -> AnyElement {
+    let scroll = desk.views_scroll.clone();
+    let active = pane
+        .views
+        .iter()
+        .position(|view| pane.active_view_id.as_ref() == Some(&view.id));
+    // Reset and Save take room from the tabs.
+    let place = (active, pane.view_dirty, width);
+    let moved = std::mem::replace(&mut desk.revealed_view, place) != place;
+    let desk = cx.entity().downgrade();
+    let views = pane.views.clone();
+    let mut bar = TabBar::new("views")
+        .underline()
+        .small()
+        .track_scroll(&scroll);
+    if moved && let Some(ix) = active {
+        scroll.scroll_to_item(ix);
+    }
+    if let Some(ix) = active {
+        bar = bar.selected_index(ix);
+    }
+    for (ix, view) in views.iter().enumerate() {
+        let count = pane.view_counts.get(ix);
+        bar = bar.child(
+            Tab::new().child(
+                h_flex()
+                    .gap_1()
+                    .child(div().max_w(px(240.)).truncate().child(view.name.clone()))
+                    .children(count.map(|count| muted(count.to_string(), cx))),
+            ),
+        );
+    }
+    let clicked = views.clone();
+    bar = bar.on_click(cx.listener(move |desk, ix: &usize, window, cx| {
+        // Enter opens the selected row again, not this tab.
+        window.focus(&desk.focus, cx);
+        if let Some(view) = clicked.get(*ix) {
+            desk.dispatch(Intent::SelectView(view.id.clone()), cx);
         }
-        LoadState::Ready(()) => match pane.empty {
-            Some(PullRequestsEmptyKind::EmptyStore) => {
-                empty_store_state(entity, cx).into_any_element()
-            }
-            Some(PullRequestsEmptyKind::ZeroMatch) => {
-                zero_match_state(pane.active_view_name.as_deref(), entity, cx).into_any_element()
-            }
-            None => {
-                let rows = visible_list_rows(pane.rows.to_vec(), collapsed_groups);
-                if rows.is_empty() {
-                    return zero_match_state(pane.active_view_name.as_deref(), entity, cx)
-                        .into_any_element();
-                }
-                render_rows(
-                    rows,
-                    view.selected_id.clone(),
-                    pull_requests_scroll,
-                    collapsed_groups,
-                    entity,
+    }));
+
+    let in_place = active.is_some_and(|ix| views[ix].can_save_in_place());
+    // Inside the bar, so its line runs under them to the edge.
+    let controls = h_flex()
+        // The tabs stand on the line, a little below the middle.
+        .pt(px(6.))
+        .gap_1()
+        .items_center()
+        .when(pane.view_dirty, |row| {
+            row.child(
+                Button::new("view-reset")
+                    .ghost()
+                    .small()
+                    .label("Reset view")
+                    .tooltip("Go back to the saved view")
+                    .on_click(send(&desk, || Intent::DiscardViewEdits)),
+            )
+            .child(
+                Button::new("view-save")
+                    .outline()
+                    .small()
+                    .label(if in_place {
+                        "Save view"
+                    } else {
+                        "Save as view"
+                    })
+                    .on_click(act(&desk, move |desk, window, cx| {
+                        if in_place {
+                            desk.dispatch(Intent::SaveActiveView, cx);
+                        } else {
+                            save_view_as(desk, window, cx);
+                        }
+                    })),
+            )
+        })
+        .child(render_view_menu(pane, &desk));
+    div()
+        .flex_none()
+        .w_full()
+        .child(bar.px_3().h(px(40.)).items_end().suffix(controls.h_full()))
+        .into_any_element()
+}
+
+/// What the reviewer can do to the active view. The menu and the view picker
+/// both list these.
+pub(super) fn view_choices(pane: &PullRequestsPaneView) -> Vec<Choice> {
+    let position = pane
+        .views
+        .iter()
+        .position(|view| pane.active_view_id.as_ref() == Some(&view.id));
+    let mut choices = vec![Choice::new("Save as new view…", save_view_as)];
+    if let Some(ix) = position {
+        let view = &pane.views[ix];
+        if pane.view_dirty && view.can_save_in_place() {
+            choices.push(Choice::new("Save changes to this view", |desk, _, cx| {
+                desk.dispatch(Intent::SaveActiveView, cx);
+            }));
+        }
+        if view.can_rename() {
+            let name = view.name.clone();
+            choices.push(Choice::new(
+                "Rename this view…",
+                move |desk, window, cx| {
+                    rename_view(desk, &name, window, cx);
+                },
+            ));
+        }
+        if ix > 0 {
+            choices.push(Choice::new("Move this view left", |desk, _, cx| {
+                desk.dispatch(Intent::MoveActiveView(-1), cx);
+            }));
+        }
+        if ix + 1 < pane.views.len() {
+            choices.push(Choice::new("Move this view right", |desk, _, cx| {
+                desk.dispatch(Intent::MoveActiveView(1), cx);
+            }));
+        }
+        if view.can_delete() {
+            let name = view.name.clone();
+            choices.push(Choice::new("Delete this view…", move |_, window, cx| {
+                confirm(
+                    "Delete this view?",
+                    format!("This deletes “{name}”. Your pull requests stay as they are."),
+                    "Delete",
+                    |desk, _, cx| desk.dispatch(Intent::DeleteActiveView, cx),
+                    window,
                     cx,
-                )
-                .into_any_element()
+                );
+            }));
+        }
+    }
+    let choices = choices.into_iter();
+    choices.map(|choice| choice.group("Manage")).collect()
+}
+
+fn render_view_menu(pane: &PullRequestsPaneView, desk: &Desk) -> impl IntoElement + use<> {
+    let desk = desk.clone();
+    let choices = view_choices(pane);
+    Button::new("view-menu")
+        .ghost()
+        .small()
+        .icon(IconName::Ellipsis)
+        .tooltip_with_action("Manage views", &ShowViews, Some(KEY_CONTEXT))
+        .dropdown_menu(move |mut menu, _, _| {
+            for choice in &choices {
+                let run = choice.run.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(choice.label.clone())
+                        .on_click(act(&desk, move |desk, window, cx| run(desk, window, cx))),
+                );
             }
+            menu
+        })
+}
+
+fn rename_view(
+    desk: &mut ReviewDesk,
+    name: &str,
+    window: &mut Window,
+    cx: &mut Context<ReviewDesk>,
+) {
+    open_text_prompt(
+        desk,
+        "Rename view",
+        "",
+        name,
+        "Rename",
+        |desk, text, _, cx| {
+            let active = desk.view.pull_requests_pane.active_view_id.clone();
+            let name = view_name(desk, text, active.as_ref())?;
+            desk.dispatch(Intent::RenameActiveView { name }, cx);
+            Ok(())
         },
+        window,
+        cx,
+    );
+}
+
+pub(super) fn save_view_as(
+    desk: &mut ReviewDesk,
+    window: &mut Window,
+    cx: &mut Context<ReviewDesk>,
+) {
+    open_text_prompt(
+        desk,
+        "Save as new view",
+        "Keeps the current filters, grouping, and order.",
+        "",
+        "Save",
+        |desk, text, _, cx| {
+            let name = view_name(desk, text, None)?;
+            desk.dispatch(Intent::SaveViewAsNew { name }, cx);
+            Ok(())
+        },
+        window,
+        cx,
+    );
+}
+
+/// The name to give a view, unless a view other than `renamed` has it.
+fn view_name(
+    desk: &ReviewDesk,
+    text: &str,
+    renamed: Option<&ViewId>,
+) -> Result<String, SharedString> {
+    let name = text.trim();
+    if name.is_empty() {
+        return Err("Enter a name for the view.".into());
+    }
+    let mut views = desk.view.pull_requests_pane.views.iter();
+    let taken = views
+        .find(|view| Some(&view.id) != renamed && view.name.to_lowercase() == name.to_lowercase());
+    match taken {
+        Some(view) => Err(format!("You already have a view named {}.", view.name).into()),
+        None => Ok(name.to_string()),
     }
 }
 
-fn empty_store_state(
-    entity: WeakEntity<ReviewDesk>,
-    cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    v_flex()
-        .flex_1()
-        .min_h_0()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .px_6()
-        .child(
-            div()
-                .text_sm()
-                .font_medium()
-                .text_center()
-                .child("No pull requests yet"),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .text_center()
-                .child("Sync from GitHub or check auth. The cache is empty — not a filter miss."),
-        )
-        .child(
-            Button::new("empty-sync")
-                .outline()
-                .small()
-                .label("Sync now")
-                .on_click(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dispatch(Intent::RefreshPullRequests, cx);
-                    });
-                }),
-        )
-}
+fn render_filters(pane: &PullRequestsPaneView, cx: &mut Context<ReviewDesk>) -> AnyElement {
+    let desk = cx.entity().downgrade();
+    let chips = filter_chips(pane);
+    let has_chips = !chips.is_empty();
+    let chips = chips.into_iter().enumerate().map(|(ix, chip)| {
+        let remove = chip.remove;
+        h_flex()
+            .flex_none()
+            .h(px(24.))
+            .pl_2()
+            .pr_0p5()
+            .gap_0p5()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(raised(cx))
+            .child(div().text_xs().child(chip.label.clone()))
+            .child(
+                remove_button(format!("chip-{ix}"), format!("Remove “{}”", chip.label))
+                    .on_click(send(&desk, move || remove())),
+            )
+    });
+    let grouping = GROUPINGS
+        .iter()
+        .find(|(group_by, _)| *group_by == pane.group_by)
+        .map_or("No grouping", |(_, label)| label);
 
-fn zero_match_state(
-    view_name: Option<&str>,
-    entity: WeakEntity<ReviewDesk>,
-    cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    let label = view_name.unwrap_or("this View");
-    v_flex()
-        .flex_1()
-        .min_h_0()
-        .items_center()
-        .justify_center()
-        .gap_3()
-        .px_6()
-        .child(
-            div()
-                .text_sm()
-                .font_medium()
-                .text_center()
-                .child("No pull requests in this View"),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .text_center()
-                .child(format!(
-                    "“{label}” filters match nothing in cache. Clear scope or switch View."
-                )),
-        )
-        .child(
-            Button::new("zero-clear-scope")
-                .outline()
-                .small()
-                .label("Clear repository scope")
-                .on_click(move |_, _, cx| {
-                    let _ = entity.update(cx, |this, cx| {
-                        this.dispatch(Intent::SetRepoScope { repo: None }, cx);
-                    });
-                }),
-        )
-}
-
-fn render_rows(
-    rows: Vec<PullRequestListRow>,
-    selected_id: Option<reviewdesk_core::PullRequestId>,
-    pull_requests_scroll: &UniformListScrollHandle,
-    collapsed_groups: &HashSet<String>,
-    entity: WeakEntity<ReviewDesk>,
-    _cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    let row_count = rows.len();
-    let scroll = pull_requests_scroll.clone();
-    let collapsed = collapsed_groups.clone();
-
-    div()
-        .flex_1()
-        .min_h_0()
-        .relative()
-        .child(
-            uniform_list("pull-requests-list", row_count, move |range, _, cx| {
-                range
-                    .map(|ix| match &rows[ix] {
-                        PullRequestListRow::Group {
-                            key,
-                            label,
-                            count,
-                            depth,
-                        } => {
-                            let is_status = is_review_status_label(label);
-                            let is_draft = label.as_str() == "Draft";
-                            let pt = if *depth == 0 { 14. } else { 8. };
-                            let chevron = if collapsed.contains(key) {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            };
-                            let group_key = Arc::new(key.clone());
-                            let owner = entity.clone();
-                            let mut header = h_flex().w_full().items_center().gap_2().child(
-                                Icon::new(chevron)
-                                    .xsmall()
-                                    .text_color(cx.theme().muted_foreground),
-                            );
-                            if is_status {
-                                header = header.child(
-                                    Icon::new(review_status_icon(label, is_draft))
-                                        .xsmall()
-                                        .text_color(review_status_color(label, is_draft, cx)),
-                                );
-                            } else {
-                                header = header.child(
-                                    Icon::new(IconName::Folder)
-                                        .xsmall()
-                                        .text_color(cx.theme().muted_foreground),
-                                );
-                            }
-                            div()
-                                .id(SharedString::from(format!("group-{ix}")))
-                                .w_full()
-                                .pl(px(list_row_pl(*depth)))
-                                .pr_4()
-                                .pt(px(pt))
-                                .pb(px(6.))
-                                .cursor_pointer()
-                                .rounded_md()
-                                .hover(|style| style.bg(cx.theme().secondary.opacity(0.3)))
-                                .on_click({
-                                    let group_key = group_key.clone();
-                                    let owner = owner.clone();
-                                    move |_, _, cx| {
-                                        let _ = owner.update(cx, |this, cx| {
-                                            this.toggle_collapsed_group(
-                                                group_key.as_ref().clone(),
-                                                cx,
-                                            );
-                                        });
-                                    }
-                                })
-                                .child(
-                                    header
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_medium()
-                                                        .child(label.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .text_color(cx.theme().muted_foreground)
-                                                        .child(count.to_string()),
-                                                ),
-                                        )
-                                        .child(div().flex_1())
-                                        .child(
-                                            Icon::new(IconName::Plus)
-                                                .xsmall()
-                                                .text_color(cx.theme().muted_foreground),
-                                        ),
-                                )
-                                .into_any_element()
-                        }
-                        PullRequestListRow::Item { item, depth } => {
-                            let id = item.id.clone();
-                            let selected = selected_id.as_ref() == Some(&item.id);
-                            let owner = entity.clone();
-                            div()
-                                .id(SharedString::from(item.id.as_str()))
-                                .w_full()
-                                .pl(px(list_row_pl(*depth)))
-                                .pr_4()
-                                .py(px(7.))
-                                .border_b_1()
-                                .border_color(cx.theme().border.opacity(0.55))
-                                .cursor_pointer()
-                                .when(selected, |el| el.bg(cx.theme().secondary.opacity(0.4)))
-                                .when(!selected, |el| {
-                                    el.hover(|style| style.bg(cx.theme().secondary.opacity(0.25)))
-                                })
-                                .on_click(move |_, _, cx| {
-                                    let id = id.clone();
-                                    let _ = owner.update(cx, |this, cx| {
-                                        this.dispatch(Intent::SelectPullRequest(id), cx);
-                                    });
-                                })
-                                .child(render_dense_row(item, cx))
-                                .into_any_element()
-                        }
-                    })
-                    .collect()
-            })
-            .size_full()
-            .track_scroll(&scroll),
-        )
-        .child(Scrollbar::vertical(&scroll))
-}
-
-/// Linear Issues/backlog row → PR (#71 HITL @ cb0f2c3).
-fn render_dense_row(item: &reviewdesk_core::PullRequestListItem, cx: &App) -> impl IntoElement {
-    let status_label = review_state_label(item.review_state, item.is_draft);
-    let status_color = review_status_color(status_label, item.is_draft, cx);
-    let number = pr_number_label(&item.id);
-    let updated = relative_time(item.updated_at);
-    let author_initial = item
-        .author_login
-        .chars()
-        .next()
-        .map(|c| c.to_ascii_uppercase().to_string())
-        .unwrap_or_else(|| "?".into());
-    let short = short_repo_name(&item.repo_label);
-
-    let mut row = h_flex()
+    h_flex()
+        .flex_none()
         .w_full()
-        .items_center()
+        .px_3()
+        .py_1p5()
         .gap_2()
+        .items_start()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(control(render_filter_button(&desk)))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .min_h(px(24.))
+                .gap_1p5()
+                .items_center()
+                .flex_wrap()
+                .children(chips)
+                .when(has_chips, |row| {
+                    row.child(
+                        Button::new("clear-filters")
+                            .ghost()
+                            .xsmall()
+                            .label("Clear all")
+                            .on_click(send(&desk, || Intent::ClearListFilters)),
+                    )
+                }),
+        )
+        .child(control(render_display_menu(pane, grouping, &desk)))
+        .child(control(
+            Button::new("pull-requests-refresh")
+                .ghost()
+                .xsmall()
+                .icon(IconName::RefreshCw)
+                .loading(pane.sync.syncing)
+                .tooltip_with_action("Refresh", &Refresh, Some(KEY_CONTEXT))
+                .on_click(send(&desk, || Intent::RefreshPullRequests)),
+        ))
+        .into_any_element()
+}
+
+/// Lines a small button up with the chips beside it.
+fn control(button: impl IntoElement) -> impl IntoElement {
+    h_flex().flex_none().h(px(24.)).items_center().child(button)
+}
+
+fn render_filter_button(desk: &Desk) -> impl IntoElement + use<> {
+    Button::new("filter-menu")
+        .ghost()
+        .xsmall()
+        .icon(IconName::ListFilter)
+        .label("Filter")
+        .tooltip_with_action("Filter the list", &ShowFilters, Some(KEY_CONTEXT))
+        .on_click(act(desk, open_filters))
+}
+
+fn render_display_menu(
+    pane: &PullRequestsPaneView,
+    grouping: &str,
+    desk: &Desk,
+) -> impl IntoElement + use<> {
+    let desk = desk.clone();
+    let current = pane.group_by;
+    let direction = pane.sort.direction;
+    Button::new("display-menu")
+        .ghost()
+        .xsmall()
+        .icon(IconName::Settings2)
+        .label("Display")
+        .tooltip(format!("Grouped by: {grouping}"))
+        .dropdown_menu(move |mut menu, _, _| {
+            menu = menu.label("Group by");
+            for (group_by, label) in GROUPINGS {
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(group_by == current)
+                        .on_click(send(&desk, move || Intent::SetGroupBy(group_by))),
+                );
+            }
+            menu = menu.separator().label("Order");
+            for (order, label) in [
+                (SortDirection::Desc, "Recently updated first"),
+                (SortDirection::Asc, "Least recently updated first"),
+            ] {
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(order == direction)
+                        .on_click(send(&desk, move || {
+                            Intent::SetSort(PullRequestListSort {
+                                direction: order,
+                                ..PullRequestListSort::default()
+                            })
+                        })),
+                );
+            }
+            menu
+        })
+}
+
+fn render_list(
+    desk: &mut ReviewDesk,
+    pane: &PullRequestsPaneView,
+    wide: bool,
+    cx: &mut Context<ReviewDesk>,
+) -> AnyElement {
+    let entity = cx.entity().downgrade();
+    match &pane.cache {
+        LoadState::Idle | LoadState::Loading => return loading("Loading pull requests…", cx),
+        LoadState::Error(error) => {
+            return failed(
+                "Could not load pull requests",
+                error,
+                send(&entity, || Intent::RefreshPullRequests),
+                cx,
+            );
+        }
+        LoadState::Ready(()) => {}
+    }
+    match pane.empty {
+        Some(PullRequestsEmptyKind::EmptyStore) if pane.sync.syncing => {
+            return loading("Fetching pull requests from GitHub…", cx);
+        }
+        Some(PullRequestsEmptyKind::EmptyStore) => {
+            return empty(
+                "No open pull requests",
+                "Pull requests you opened, or were asked to review, show up here.",
+                cx,
+            )
+            .child(
+                Button::new("sync-now")
+                    .outline()
+                    .small()
+                    .icon(IconName::RefreshCw)
+                    .label("Check again")
+                    .on_click(send(&entity, || Intent::RefreshPullRequests)),
+            )
+            .into_any_element();
+        }
+        Some(PullRequestsEmptyKind::ZeroMatch) => {
+            let mut repos = pane.repo_counts.iter();
+            let here = repos.find(|(repo, _)| pane.repo_scope.as_ref() == Some(repo));
+            let hidden = match here.map_or(pane.cache_count, |(_, count)| *count) {
+                1 => "1 pull request is hidden.".to_string(),
+                count => format!("{count} pull requests are hidden."),
+            };
+            return empty("Nothing matches these filters", hidden, cx)
+                .child(
+                    Button::new("show-all")
+                        .outline()
+                        .small()
+                        .label("Show all pull requests")
+                        .on_click(send(&entity, || Intent::ClearListFilters)),
+                )
+                .into_any_element();
+        }
+        None => {}
+    }
+    let rows = desk.pull_request_rows();
+    let cursor = desk.place_pull_requests_cursor(&rows);
+    let collapsed: Arc<[bool]> = rows
+        .iter()
+        .map(|row| match row {
+            PullRequestListRow::Group { key, .. } => desk.is_group_collapsed(key),
+            PullRequestListRow::Item { .. } => false,
+        })
+        .collect();
+    let pinned = PinnedGroup {
+        rows: rows.clone(),
+        collapsed: collapsed.clone(),
+        desk: entity.clone(),
+    };
+    let grouped = matches!(
+        pane.group_by,
+        ViewGroupBy::Repo | ViewGroupBy::RepoThenReviewState
+    );
+    let unsent = desk.composers.unsent_counts(cx);
+    let columns = Columns {
+        repo: (pane.repo_scope.is_none() && !grouped).then(|| {
+            let items = rows.iter().filter_map(|row| match row {
+                PullRequestListRow::Item { item, .. } => Some(item),
+                PullRequestListRow::Group { .. } => None,
+            });
+            let names = items.map(|item| short_repo(&item.repo_label).chars().count());
+            let longest = names.max().unwrap_or(0) as f32;
+            px(REPO_LETTER * longest).min(MAX_REPO_WIDTH)
+        }),
+        labels: wide,
+    };
+    scrolling(
+        uniform_list("pull-requests", rows.len(), move |range, _, cx| {
+            range
+                .map(|ix| {
+                    let content = match &rows[ix] {
+                        PullRequestListRow::Group { label, count, .. } => {
+                            render_group(label, *count, collapsed[ix], cx)
+                        }
+                        PullRequestListRow::Item { item, .. } => {
+                            let unsent = unsent.get(&item.id).copied().unwrap_or(0);
+                            render_item(item, unsent, columns, cx)
+                        }
+                    };
+                    let depth = match &rows[ix] {
+                        PullRequestListRow::Group { depth, .. }
+                        | PullRequestListRow::Item { depth, .. } => f32::from(*depth),
+                    };
+                    let is_selected = cursor == Some(ix);
+                    let (hover, clicked) = (hovered(cx), rows.clone());
+                    list_row(is_selected, cx)
+                        .id(ix)
+                        .h(px(36.))
+                        .pl(px(16. + 14. * depth))
+                        .pr_4()
+                        .cursor_pointer()
+                        .when(!is_selected, |row| row.hover(move |row| row.bg(hover)))
+                        .on_click(act(&entity, move |desk, _, cx| {
+                            desk.open_pull_request_row(ix, &clicked[ix], cx);
+                        }))
+                        .child(content)
+                        .into_any_element()
+                })
+                .collect()
+        })
+        .size_full()
+        .with_decoration(pinned)
+        .track_scroll(&desk.pull_requests_scroll),
+        &desk.pull_requests_scroll,
+    )
+    .into_any_element()
+}
+
+/// Keeps the heading of the first visible row at the top of the list.
+struct PinnedGroup {
+    rows: Arc<[PullRequestListRow]>,
+    /// For each row, whether it is a heading with its rows hidden.
+    collapsed: Arc<[bool]>,
+    desk: Desk,
+}
+
+impl PinnedGroup {
+    fn heading_above(&self, ix: usize, below_depth: u8) -> Option<(usize, &str, usize, u8)> {
+        let rows = self.rows.iter().enumerate().take(ix + 1).rev();
+        rows.into_iter().find_map(|(ix, row)| match row {
+            PullRequestListRow::Group {
+                label,
+                count,
+                depth,
+                ..
+            } if *depth < below_depth => Some((ix, label.as_str(), *count, *depth)),
+            _ => None,
+        })
+    }
+}
+
+impl UniformListDecoration for PinnedGroup {
+    fn compute(
+        &self,
+        visible: Range<usize>,
+        _: Bounds<Pixels>,
+        scrolled: Point<Pixels>,
+        row_height: Pixels,
+        _: usize,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let layer = div().size_full();
+        let first = visible.start;
+        let Some((ix, label, count, depth)) = self
+            .heading_above(first, u8::MAX)
+            .filter(|_| scrolled.y < px(0.))
+        else {
+            return layer.into_any_element();
+        };
+        let label = match self.heading_above(ix, depth) {
+            Some((_, outer, ..)) => format!("{outer}, {label}"),
+            None => label.to_string(),
+        };
+        // The next heading pushes this one out.
+        let next_is_heading = matches!(
+            self.rows.get(first + 1),
+            Some(PullRequestListRow::Group { .. })
+        );
+        let pushed = if next_is_heading {
+            (row_height * first + scrolled.y).min(px(0.))
+        } else {
+            px(0.)
+        };
+        let rows = self.rows.clone();
+        layer
+            .child(
+                div()
+                    .id("pinned-group")
+                    .absolute()
+                    .top(pushed - scrolled.y)
+                    .left_0()
+                    .w_full()
+                    .h(row_height)
+                    .px_4()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .occlude()
+                    .cursor_pointer()
+                    .on_click(act(&self.desk, move |desk, _, cx| {
+                        desk.open_pull_request_row(ix, &rows[ix], cx);
+                        desk.pull_requests_scroll
+                            .scroll_to_item_strict(ix, ScrollStrategy::Top);
+                    }))
+                    .child(render_group(&label, count, self.collapsed[ix], cx)),
+            )
+            .into_any_element()
+    }
+}
+
+fn render_group(label: &str, count: usize, collapsed: bool, cx: &App) -> gpui_kit::Div {
+    h_flex()
+        .size_full()
+        .gap_2()
+        .items_center()
+        .child(disclosure(!collapsed, cx))
+        .child(div().text_sm().font_medium().child(label.to_string()))
+        .child(muted(count.to_string(), cx))
+}
+
+/// More than the average letter of a small name.
+const REPO_LETTER: f32 = 7.;
+const MAX_REPO_WIDTH: Pixels = px(120.);
+
+/// Which columns a row has room and reason for.
+#[derive(Clone, Copy)]
+struct Columns {
+    /// As wide as the longest name, so titles get the rest. `None` when the list
+    /// or the group already names the repository.
+    repo: Option<Pixels>,
+    labels: bool,
+}
+
+/// `unsent` counts text in open composers, which are not drafts yet.
+fn render_item(
+    item: &PullRequestListItem,
+    unsent: u32,
+    columns: Columns,
+    cx: &App,
+) -> gpui_kit::Div {
+    let facts = item.facts;
+    let (_, number) = repo_and_number(&item.id);
+    h_flex()
+        .size_full()
+        .gap_2()
+        .items_center()
+        .child(hint(
+            "review-state",
+            review_state_label(item.review_state, item.is_draft),
+            review_state_icon(item.review_state, item.is_draft, cx),
+        ))
+        .child(
+            muted(number.to_string(), cx)
+                .flex_none()
+                .w(px(52.))
+                .truncate(),
+        )
+        .child(title_line("title", item.title.clone()).flex_1().text_sm())
+        .children(drafts_pill(facts.drafts + unsent, cx))
+        .children(conflicts_icon(facts.conflicts, cx))
+        .when(columns.labels, |row| {
+            row.children(
+                item.labels
+                    .iter()
+                    .take(2)
+                    .map(|label| label_pill(label, cx)),
+            )
+            .when(item.labels.len() > 2, |row| {
+                let rest = item.labels[2..].iter();
+                let rest: Vec<_> = rest.map(|label| label.name.as_str()).collect();
+                row.child(hint(
+                    "more-labels",
+                    rest.join(", "),
+                    muted(format!("+{}", rest.len()), cx),
+                ))
+            })
+        })
+        .when_some(columns.repo, |row, width| {
+            row.child(
+                muted(short_repo(&item.repo_label).to_string(), cx)
+                    .flex_none()
+                    .w(width)
+                    .truncate(),
+            )
+        })
         .child(
             h_flex()
                 .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(32.))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(number),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(28.))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(updated),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(14.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(review_status_icon(status_label, item.is_draft))
-                                .xsmall()
-                                .text_color(status_color),
-                        ),
-                ),
+                .w(px(84.))
+                .justify_end()
+                .child(short_line_counts(
+                    LineCounts {
+                        added: facts.additions as usize,
+                        removed: facts.deletions as usize,
+                    },
+                    cx,
+                )),
         )
+        .child(checks_icon(facts.checks, cx))
+        .child(hint(
+            "author",
+            item.author_login.clone(),
+            avatar(&item.author_login, px(18.)),
+        ))
         .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_sm()
-                .truncate()
-                .child(item.title.clone()),
+            muted(short_age(item.updated_at), cx)
+                .flex_none()
+                .w(px(32.))
+                .text_right(),
         )
-        .child(repo_pill(&short, cx));
-
-    for label in item.labels.iter().take(2) {
-        row = row.child(label_pill(&label.name, &label.color, cx));
-    }
-
-    row.child(
-        div()
-            .size(px(20.))
-            .rounded_full()
-            .bg(author_color(&item.author_login, cx))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .text_xs()
-                    .font_medium()
-                    .text_color(cx.theme().background)
-                    .child(author_initial),
-            ),
-    )
-}
-
-fn repo_pill(name: &str, cx: &App) -> impl IntoElement {
-    h_flex()
-        .items_center()
-        .gap_1()
-        .px_1()
-        .py(px(2.))
-        .rounded_md()
-        .bg(cx.theme().secondary.opacity(0.65))
-        .flex_shrink_0()
-        .child(
-            Icon::new(IconName::Github)
-                .xsmall()
-                .text_color(cx.theme().muted_foreground),
-        )
-        .child(
-            div()
-                .max_w(px(110.))
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .truncate()
-                .child(name.to_string()),
-        )
-}
-
-fn label_pill(name: &str, hex: &str, cx: &App) -> impl IntoElement {
-    let color = provider_label_color(name, hex, cx);
-    h_flex()
-        .items_center()
-        .gap_1()
-        .px_1()
-        .py(px(2.))
-        .rounded_md()
-        .bg(color.opacity(0.22))
-        .border_1()
-        .border_color(color.opacity(0.55))
-        .flex_shrink_0()
-        .child(div().size(px(6.)).rounded_full().bg(color))
-        .child(
-            div()
-                .max_w(px(120.))
-                .text_xs()
-                .text_color(color)
-                .truncate()
-                .child(name.to_string()),
-        )
-}
-
-fn is_review_status_label(label: &str) -> bool {
-    matches!(
-        label,
-        "Review required"
-            | "Approved"
-            | "Changes requested"
-            | "Draft"
-            | "Commented"
-            | "Dismissed"
-            | "Unknown"
-    )
-}
-
-fn review_status_color(state: &str, is_draft: bool, cx: &App) -> gpui_kit::Hsla {
-    if is_draft || state == "Draft" {
-        return cx.theme().muted_foreground;
-    }
-    match state {
-        "Approved" => cx.theme().success,
-        "Changes requested" => cx.theme().danger,
-        "Review required" => cx.theme().warning,
-        _ => cx.theme().muted_foreground,
-    }
-}
-
-fn review_status_icon(state: &str, is_draft: bool) -> IconName {
-    if is_draft || state == "Draft" {
-        return IconName::Square;
-    }
-    match state {
-        "Approved" => IconName::CircleCheck,
-        "Changes requested" => IconName::CircleAlert,
-        "Review required" => IconName::LoaderCircle,
-        _ => IconName::Dash,
-    }
-}
-
-fn provider_label_color(name: &str, hex: &str, cx: &App) -> gpui_kit::Hsla {
-    let _ = hex;
-    match name {
-        "wayfinder:prototype" => cx.theme().accent,
-        "wayfinder:grilling" => cx.theme().warning,
-        "billing" => cx.theme().success,
-        "design" | "ui" => cx.theme().info,
-        "core" => cx.theme().danger.opacity(0.75),
-        "shell" => cx.theme().accent.opacity(0.8),
-        "infra" => cx.theme().muted_foreground,
-        _ => {
-            let n = name
-                .bytes()
-                .fold(0u32, |acc, b| acc.wrapping_add(u32::from(b)));
-            match n % 5 {
-                0 => cx.theme().accent,
-                1 => cx.theme().success,
-                2 => cx.theme().warning,
-                3 => cx.theme().info,
-                _ => cx.theme().link,
-            }
-        }
-    }
-}
-
-fn author_color(author: &str, cx: &App) -> gpui_kit::Hsla {
-    match author.chars().next().unwrap_or('a').to_ascii_lowercase() {
-        'a'..='e' => cx.theme().accent,
-        'f'..='j' => cx.theme().success,
-        'k'..='o' => cx.theme().warning,
-        _ => cx.theme().info,
-    }
-}
-
-fn pr_number_label(id: &reviewdesk_core::PullRequestId) -> String {
-    id.as_str()
-        .rsplit_once('#')
-        .map(|(_, n)| format!("#{n}"))
-        .unwrap_or_else(|| "#?".into())
-}
-
-fn short_repo_name(full: &str) -> String {
-    full.rsplit_once('/')
-        .map(|(_, name)| name.to_string())
-        .unwrap_or_else(|| full.to_string())
-}
-
-fn relative_time(at: chrono::DateTime<chrono::Utc>) -> String {
-    let now = chrono::Utc::now();
-    let Ok(delta) = now.signed_duration_since(at).to_std() else {
-        return "—".into();
-    };
-    let secs = delta.as_secs();
-    if secs < 60 {
-        return "now".into();
-    }
-    let mins = secs / 60;
-    if mins < 60 {
-        return format!("{mins}m");
-    }
-    let hours = mins / 60;
-    if hours < 48 {
-        return format!("{hours}h");
-    }
-    let days = hours / 24;
-    if days < 14 {
-        return format!("{days}d");
-    }
-    format!("{}w", days / 7)
 }

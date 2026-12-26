@@ -1,114 +1,173 @@
 //! Pending review and Thread write-through orchestration (ADR-0004).
 
 use reviewdesk_core::{
-    PendingDiffReviewComment, Provider, ProviderError, PullRequestId, PullRequestThreads,
-    ReviewSubmitEvent, ThreadId, ThreadStatus, TimelineConversationComment,
+    CommentKind, PendingDiffReviewComment, Provider, ProviderError, PullRequestId,
+    PullRequestThreads, ReviewCommentId, ReviewSubmitEvent, ThreadId, ThreadStatus,
+    TimelineConversationComment, suggestion_from_body,
 };
 
+use crate::messages::short_repo;
 use crate::sync::AppLocalStore;
 
-pub async fn load_threads_from_store(
-    store: &AppLocalStore,
-    id: &PullRequestId,
-) -> Result<Option<PullRequestThreads>, ProviderError> {
-    store
-        .get_pull_request_threads(id)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))
+/// One change to the review of a pull request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadsWrite {
+    /// A new draft on the Pending review, or a draft reply to a Thread.
+    AddDraft(PendingDiffReviewComment),
+    EditDraft {
+        comment_id: ReviewCommentId,
+        body: String,
+    },
+    DeleteDraft(ReviewCommentId),
+    /// The viewer's own comment, which everyone sees already.
+    EditPosted {
+        comment_id: ReviewCommentId,
+        kind: CommentKind,
+        body: String,
+    },
+    DeletePosted {
+        comment_id: ReviewCommentId,
+        kind: CommentKind,
+    },
+    SubmitReview {
+        event: ReviewSubmitEvent,
+        summary_body: Option<String>,
+    },
+    DiscardReview,
+    SetStatus {
+        thread_id: ThreadId,
+        status: ThreadStatus,
+    },
+    TimelineComment(TimelineConversationComment),
 }
 
-pub async fn load_threads_via_store(
-    provider: &dyn Provider,
-    store: &AppLocalStore,
-    id: &PullRequestId,
-) -> Result<PullRequestThreads, ProviderError> {
-    if let Some(cached) = load_threads_from_store(store, id).await? {
-        return Ok(cached);
+impl ThreadsWrite {
+    /// Shows the result before the Provider answers, where it is certain.
+    ///
+    /// New comments wait for the Provider because it assigns their ids.
+    pub fn apply_optimistically(&self, snapshot: &mut PullRequestThreads) {
+        match self {
+            Self::EditDraft { comment_id, body }
+            | Self::EditPosted {
+                comment_id, body, ..
+            } => {
+                for comment in snapshot.threads.iter_mut().flat_map(|t| &mut t.comments) {
+                    if comment.id == *comment_id {
+                        comment.body.clone_from(body);
+                        comment.suggestion = suggestion_from_body(body);
+                    }
+                }
+            }
+            Self::DeleteDraft(comment_id) | Self::DeletePosted { comment_id, .. } => {
+                for thread in &mut snapshot.threads {
+                    thread.comments.retain(|comment| comment.id != *comment_id);
+                }
+                snapshot.threads.retain(|t| !t.comments.is_empty());
+            }
+            Self::SetStatus { thread_id, status } => {
+                for thread in snapshot.threads.iter_mut().filter(|t| t.id == *thread_id) {
+                    thread.status = *status;
+                }
+            }
+            Self::AddDraft(_)
+            | Self::SubmitReview { .. }
+            | Self::DiscardReview
+            | Self::TimelineComment(_) => {}
+        }
     }
-    refresh_threads_from_provider(provider, store, id).await
+
+    /// Confirmation for changes the reviewer cannot see in place.
+    pub fn success_message(&self, id: &PullRequestId) -> Option<String> {
+        let what = short_repo(id.as_str());
+        match self {
+            Self::SubmitReview { event, .. } => Some(match event {
+                ReviewSubmitEvent::Approve => format!("Approved {what}"),
+                ReviewSubmitEvent::RequestChanges => format!("Requested changes on {what}"),
+                ReviewSubmitEvent::Comment => format!("Sent your review of {what}"),
+            }),
+            Self::DiscardReview => Some(format!("Discarded your drafts on {what}")),
+            Self::TimelineComment(_) => Some(format!("Commented on {what}")),
+            Self::AddDraft(_)
+            | Self::EditDraft { .. }
+            | Self::DeleteDraft(_)
+            | Self::EditPosted { .. }
+            | Self::DeletePosted { .. }
+            | Self::SetStatus { .. } => None,
+        }
+    }
+
+    pub fn failure_message(&self) -> &'static str {
+        match self {
+            Self::AddDraft(_) => "Could not save the draft",
+            Self::EditDraft { .. } => "Could not update the draft",
+            Self::DeleteDraft(_) => "Could not delete the draft",
+            Self::EditPosted { .. } => "Could not change the comment",
+            Self::DeletePosted { .. } => "Could not delete the comment",
+            Self::SubmitReview { .. } => "Could not submit the review",
+            Self::DiscardReview => "Could not discard the drafts",
+            Self::SetStatus {
+                status: ThreadStatus::Resolved,
+                ..
+            } => "Could not resolve the thread",
+            Self::SetStatus { .. } => "Could not reopen the thread",
+            Self::TimelineComment(_) => "Could not post the comment",
+        }
+    }
 }
 
-pub async fn refresh_threads_from_provider(
+/// Runs `write` at the Provider, then saves the Provider's answer.
+pub async fn apply_threads_write(
     provider: &dyn Provider,
     store: &AppLocalStore,
     id: &PullRequestId,
+    write: ThreadsWrite,
 ) -> Result<PullRequestThreads, ProviderError> {
-    let snapshot = provider.fetch_pull_request_threads(id).await?;
-    store
-        .put_pull_request_threads(id, &snapshot)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?;
-    Ok(snapshot)
-}
-
-pub async fn add_pending_diff_review_comment(
-    provider: &dyn Provider,
-    store: &AppLocalStore,
-    id: &PullRequestId,
-    comment: PendingDiffReviewComment,
-) -> Result<PullRequestThreads, ProviderError> {
-    let snapshot = provider
-        .add_pending_diff_review_comment(id, comment)
-        .await?;
-    store
-        .put_pull_request_threads(id, &snapshot)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?;
-    Ok(snapshot)
-}
-
-pub async fn submit_pending_review(
-    provider: &dyn Provider,
-    store: &AppLocalStore,
-    id: &PullRequestId,
-    event: ReviewSubmitEvent,
-    summary_body: Option<String>,
-) -> Result<PullRequestThreads, ProviderError> {
-    let snapshot = provider
-        .submit_pending_review(id, event, summary_body)
-        .await?;
-    store
-        .put_pull_request_threads(id, &snapshot)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?;
-    Ok(snapshot)
-}
-
-pub async fn discard_pending_review(
-    provider: &dyn Provider,
-    store: &AppLocalStore,
-    id: &PullRequestId,
-) -> Result<PullRequestThreads, ProviderError> {
-    let snapshot = provider.discard_pending_review(id).await?;
-    store
-        .put_pull_request_threads(id, &snapshot)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?;
-    Ok(snapshot)
-}
-
-pub async fn set_thread_status(
-    provider: &dyn Provider,
-    store: &AppLocalStore,
-    id: &PullRequestId,
-    thread_id: &ThreadId,
-    status: ThreadStatus,
-) -> Result<PullRequestThreads, ProviderError> {
-    let snapshot = provider.set_thread_status(id, thread_id, status).await?;
-    store
-        .put_pull_request_threads(id, &snapshot)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?;
-    Ok(snapshot)
-}
-
-pub async fn publish_timeline_comment(
-    provider: &dyn Provider,
-    store: &AppLocalStore,
-    id: &PullRequestId,
-    comment: TimelineConversationComment,
-) -> Result<PullRequestThreads, ProviderError> {
-    let snapshot = provider.publish_timeline_comment(id, comment).await?;
+    let snapshot = match write {
+        ThreadsWrite::AddDraft(comment) => {
+            provider
+                .add_pending_diff_review_comment(id, comment)
+                .await?
+        }
+        ThreadsWrite::EditDraft { comment_id, body } => {
+            provider
+                .update_pending_review_comment(id, &comment_id, &body)
+                .await?
+        }
+        ThreadsWrite::DeleteDraft(comment_id) => {
+            provider
+                .delete_pending_review_comment(id, &comment_id)
+                .await?
+        }
+        ThreadsWrite::EditPosted {
+            comment_id,
+            kind,
+            body,
+        } => {
+            provider
+                .update_posted_comment(id, &comment_id, kind, &body)
+                .await?
+        }
+        ThreadsWrite::DeletePosted { comment_id, kind } => {
+            provider
+                .delete_posted_comment(id, &comment_id, kind)
+                .await?
+        }
+        ThreadsWrite::SubmitReview {
+            event,
+            summary_body,
+        } => {
+            provider
+                .submit_pending_review(id, event, summary_body)
+                .await?
+        }
+        ThreadsWrite::DiscardReview => provider.discard_pending_review(id).await?,
+        ThreadsWrite::SetStatus { thread_id, status } => {
+            provider.set_thread_status(id, &thread_id, status).await?
+        }
+        ThreadsWrite::TimelineComment(comment) => {
+            provider.publish_timeline_comment(id, comment).await?
+        }
+    };
     store
         .put_pull_request_threads(id, &snapshot)
         .await
@@ -126,7 +185,7 @@ mod tests {
         DiffAnchor, DiffLineSide, NotificationListOptions, NotificationPage, NotificationThreadId,
         Patch, PendingReview, PipelinesSnapshot, PullRequestDetail, PullRequestId,
         PullRequestListItem, PullRequestListOptions, RerunTarget, ReviewComment, ReviewCommentId,
-        Thread, ThreadId, ThreadStatus, suggestion_from_body,
+        Thread, ThreadId, ThreadStatus,
     };
     use reviewdesk_localstore::TursoLocalStore;
     use tempfile::tempdir;
@@ -257,6 +316,8 @@ mod tests {
                 body: comment.body,
                 is_pending: true,
                 suggestion,
+                created_at: None,
+                kind: None,
             };
 
             if let Some(thread_id) = comment.reply_to_thread {
@@ -269,6 +330,7 @@ mod tests {
             } else {
                 let thread_id = ThreadId::new(format!("t-{}", snapshot.threads.len() + 1));
                 snapshot.threads.push(Thread {
+                    verdict: None,
                     id: thread_id,
                     anchor: Some(comment.anchor),
                     status: ThreadStatus::Open,
@@ -395,8 +457,11 @@ mod tests {
                 body: comment.body,
                 is_pending: false,
                 suggestion,
+                created_at: None,
+                kind: None,
             };
             snapshot.threads.push(Thread {
+                verdict: None,
                 id: ThreadId::new(format!("t-timeline-{}", snapshot.threads.len() + 1)),
                 anchor: None,
                 status: ThreadStatus::Open,
@@ -428,14 +493,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_review_draft_survives_store_reopen() {
+    async fn draft_is_saved_to_the_store() {
         let (_dir, store) = open_app_store().await;
         let provider = MemoryProvider::new();
         let id = pr_id("acme/widgets#1");
 
-        add_pending_diff_review_comment(&provider, &store, &id, sample_comment())
-            .await
-            .expect("write");
+        apply_threads_write(
+            &provider,
+            &store,
+            &id,
+            ThreadsWrite::AddDraft(sample_comment()),
+        )
+        .await
+        .expect("write");
 
         let cached = store
             .get_pull_request_threads(&id)
@@ -445,12 +515,6 @@ mod tests {
         assert!(cached.pending_review.is_some());
         assert_eq!(cached.threads.len(), 1);
         assert!(cached.threads[0].comments[0].is_pending);
-
-        let reloaded = load_threads_from_store(&store, &id)
-            .await
-            .expect("load")
-            .expect("rows");
-        assert_eq!(reloaded, cached);
     }
 
     #[tokio::test]
@@ -459,12 +523,25 @@ mod tests {
         let provider = MemoryProvider::new();
         let id = pr_id("acme/widgets#2");
 
-        add_pending_diff_review_comment(&provider, &store, &id, sample_comment())
-            .await
-            .expect("write");
-        submit_pending_review(&provider, &store, &id, ReviewSubmitEvent::Comment, None)
-            .await
-            .expect("submit");
+        apply_threads_write(
+            &provider,
+            &store,
+            &id,
+            ThreadsWrite::AddDraft(sample_comment()),
+        )
+        .await
+        .expect("write");
+        apply_threads_write(
+            &provider,
+            &store,
+            &id,
+            ThreadsWrite::SubmitReview {
+                event: ReviewSubmitEvent::Comment,
+                summary_body: None,
+            },
+        )
+        .await
+        .expect("submit");
 
         let cached = store
             .get_pull_request_threads(&id)
@@ -481,10 +558,15 @@ mod tests {
         let provider = MemoryProvider::new();
         let id = pr_id("acme/widgets#3");
 
-        add_pending_diff_review_comment(&provider, &store, &id, sample_comment())
-            .await
-            .expect("write");
-        discard_pending_review(&provider, &store, &id)
+        apply_threads_write(
+            &provider,
+            &store,
+            &id,
+            ThreadsWrite::AddDraft(sample_comment()),
+        )
+        .await
+        .expect("write");
+        apply_threads_write(&provider, &store, &id, ThreadsWrite::DiscardReview)
             .await
             .expect("discard");
 
@@ -499,6 +581,7 @@ mod tests {
 
     fn sample_open_thread() -> Thread {
         Thread {
+            verdict: None,
             id: ThreadId::new("t-resolve"),
             anchor: Some(DiffAnchor {
                 path: "src/lib.rs".into(),
@@ -513,6 +596,8 @@ mod tests {
                 body: "Please fix.".into(),
                 is_pending: false,
                 suggestion: None,
+                created_at: None,
+                kind: None,
             }],
         }
     }
@@ -540,12 +625,14 @@ mod tests {
         let id = pr_id("acme/widgets#10");
         seed_threads(&provider, &store, &id).await;
 
-        set_thread_status(
+        apply_threads_write(
             &provider,
             &store,
             &id,
-            &ThreadId::new("t-resolve"),
-            ThreadStatus::Resolved,
+            ThreadsWrite::SetStatus {
+                thread_id: ThreadId::new("t-resolve"),
+                status: ThreadStatus::Resolved,
+            },
         )
         .await
         .expect("resolve");
@@ -564,13 +651,13 @@ mod tests {
         let provider = MemoryProvider::new();
         let id = pr_id("acme/widgets#11");
 
-        publish_timeline_comment(
+        apply_threads_write(
             &provider,
             &store,
             &id,
-            TimelineConversationComment {
+            ThreadsWrite::TimelineComment(TimelineConversationComment {
                 body: "Ship when green.".into(),
-            },
+            }),
         )
         .await
         .expect("publish");
@@ -595,12 +682,14 @@ mod tests {
         seed_threads(&provider, &store, &id).await;
         provider.set_fail_writes(true);
 
-        let err = set_thread_status(
+        let err = apply_threads_write(
             &provider,
             &store,
             &id,
-            &ThreadId::new("t-resolve"),
-            ThreadStatus::Resolved,
+            ThreadsWrite::SetStatus {
+                thread_id: ThreadId::new("t-resolve"),
+                status: ThreadStatus::Resolved,
+            },
         )
         .await
         .expect_err("expected failure");
@@ -621,12 +710,48 @@ mod tests {
         provider.set_fail_writes(true);
         let id = pr_id("acme/widgets#4");
 
-        let err = add_pending_diff_review_comment(&provider, &store, &id, sample_comment())
-            .await
-            .expect_err("expected failure");
+        let err = apply_threads_write(
+            &provider,
+            &store,
+            &id,
+            ThreadsWrite::AddDraft(sample_comment()),
+        )
+        .await
+        .expect_err("expected failure");
         assert!(matches!(err, ProviderError::Other(_)));
 
         let cached = store.get_pull_request_threads(&id).await.expect("read");
         assert!(cached.is_none());
+    }
+
+    #[test]
+    fn optimistic_writes_change_only_what_is_certain() {
+        let mut thread = sample_open_thread();
+        thread.comments[0].is_pending = true;
+        let comment_id = thread.comments[0].id.clone();
+        let mut snapshot = PullRequestThreads {
+            threads: vec![thread],
+            pending_review: None,
+        };
+
+        ThreadsWrite::EditDraft {
+            comment_id: comment_id.clone(),
+            body: "New text".into(),
+        }
+        .apply_optimistically(&mut snapshot);
+        assert_eq!(snapshot.threads[0].comments[0].body, "New text");
+
+        ThreadsWrite::SetStatus {
+            thread_id: ThreadId::new("t-resolve"),
+            status: ThreadStatus::Resolved,
+        }
+        .apply_optimistically(&mut snapshot);
+        assert_eq!(snapshot.threads[0].status, ThreadStatus::Resolved);
+
+        ThreadsWrite::AddDraft(sample_comment()).apply_optimistically(&mut snapshot);
+        assert_eq!(snapshot.threads.len(), 1);
+
+        ThreadsWrite::DeleteDraft(comment_id).apply_optimistically(&mut snapshot);
+        assert!(snapshot.threads.is_empty());
     }
 }

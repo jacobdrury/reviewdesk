@@ -1,799 +1,373 @@
-//! Pipelines tab (baked layout B): Run history nav + stage-grouped job detail.
-//!
-//! Visual language from `prototype/pipelines-tab` variant B — Linear Issues chrome,
-//! dual-pane Project detail, collapsible stage groups. Real LocalStore snapshot data.
+//! Pipelines tab: runs on the left, the selected run's jobs on the right.
 
-use std::collections::HashSet;
+use std::sync::Arc;
 
+use chrono::Utc;
+use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    button::Button,
     h_flex,
     resizable::{h_resizable, resizable_panel},
-    scroll::Scrollbar,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{
-    App, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, UniformListScrollHandle, WeakEntity, div,
+    AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px, uniform_list,
 };
-
 use reviewdesk_core::{
-    CheckRollup, CheckRollupState, Job, JobState, Pipeline, PipelineKind, PipelinesSnapshot,
-    RerunAction, aggregate_pipeline_state,
+    Job, JobState, Pipeline, PipelineKind, PipelinesSnapshot, RerunAction, aggregate_pipeline_state,
 };
 
 use crate::app::ReviewDesk;
+use crate::messages::{age, duration};
 use crate::review_session::{Intent, LoadState, SessionView};
+use crate::ui::check_rollup::{can_rerun, can_rerun_all, job_icon, job_words, rollup};
+use crate::ui::common::{
+    Desk, act, empty, failed, header_bar, hovered, list_row, loading, muted, scrolling, send,
+};
 
-/// Matches Linear Issues list nest padding from the PR-list / Pipelines prototype.
-const LIST_ROW_BASE_PL: f32 = 16.;
-const LIST_NEST_STEP: f32 = 20.;
+/// Wider, and the result is too far from the name to read across.
+const MAX_WIDTH: Pixels = px(880.);
 
-fn list_row_pl(depth: u8) -> f32 {
-    LIST_ROW_BASE_PL + LIST_NEST_STEP * f32::from(depth)
-}
-
-/// GPUI chrome for the Pipelines tab (scroll + selection + disclosure).
-pub(crate) struct PipelinesChrome<'a> {
-    pub list_scroll: &'a UniformListScrollHandle,
-    pub detail_scroll: &'a UniformListScrollHandle,
-    pub selected_pipeline: usize,
-    pub collapsed_groups: &'a HashSet<String>,
-}
-
-pub(crate) fn render_pipelines_tab(
+pub(super) fn render_pipelines_tab(
+    desk: &mut ReviewDesk,
     view: &SessionView,
-    chrome: PipelinesChrome<'_>,
-    entity: WeakEntity<ReviewDesk>,
+    window: &Window,
     cx: &mut Context<ReviewDesk>,
-) -> gpui_kit::AnyElement {
-    match &view.pipelines {
-        LoadState::Idle | LoadState::Loading => v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Loading Pipelines…"),
-            )
-            .into_any_element(),
-        LoadState::Error(error) => v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().danger)
-                    .child(error.to_string()),
-            )
-            .into_any_element(),
-        LoadState::Ready(snapshot) => {
-            render_run_history(view, snapshot, chrome, entity, cx).into_any_element()
+) -> AnyElement {
+    let entity = cx.entity().downgrade();
+    let snapshot = match &view.pipelines {
+        LoadState::Idle | LoadState::Loading => return loading("Loading pipelines…", cx),
+        LoadState::Error(error) => {
+            return failed(
+                "Could not load pipelines",
+                error,
+                send(&entity, || Intent::Refresh),
+                cx,
+            );
         }
-    }
-}
-
-fn render_run_history(
-    view: &SessionView,
-    snapshot: &PipelinesSnapshot,
-    chrome: PipelinesChrome<'_>,
-    entity: WeakEntity<ReviewDesk>,
-    cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    let list_scroll = chrome.list_scroll.clone();
-    let detail_scroll = chrome.detail_scroll.clone();
-    let collapsed = chrome.collapsed_groups.clone();
-    let selected = chrome
-        .selected_pipeline
-        .min(snapshot.pipelines.len().saturating_sub(1));
-    let pipelines = snapshot.pipelines.clone();
-    let rerun_busy = view.pipelines_rerun_busy;
-    let empty = pipelines.is_empty();
-
-    v_flex()
-        .size_full()
-        .min_h_0()
-        .child(render_linear_toolbar(&snapshot.rollup, cx))
-        .child(if empty {
-            empty_state(
-                "No Pipelines for this head. Empty is not a pass — nothing reported yet.",
-                cx,
-            )
-            .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    h_resizable("pipelines-split")
-                        .child(
-                            resizable_panel()
-                                .size(px(240.))
-                                .size_range(px(200.)..px(340.))
-                                .child(render_pipeline_nav(
-                                    pipelines.clone(),
-                                    selected,
-                                    list_scroll,
-                                    entity.clone(),
-                                    cx,
-                                )),
-                        )
-                        .child(resizable_panel().size_range(px(280.)..px(2000.)).child(
-                            render_run_detail(
-                                pipelines.get(selected).cloned(),
-                                selected,
-                                collapsed,
-                                detail_scroll,
-                                rerun_busy,
-                                entity,
-                                cx,
-                            ),
-                        )),
-                )
-                .into_any_element()
-        })
-}
-
-/// Quiet Filter + Display strip + Check rollup chip (Linear top chrome).
-fn render_linear_toolbar(rollup: &CheckRollup, cx: &mut Context<ReviewDesk>) -> impl IntoElement {
-    let color = rollup_color(rollup.state, cx);
-    let icon = rollup_icon(rollup.state);
-    h_flex()
-        .w_full()
-        .px_4()
-        .py_2()
-        .items_center()
-        .gap_2()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(
-            h_flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py(px(4.))
-                .rounded_md()
-                .hover(|s| s.bg(cx.theme().secondary.opacity(0.5)))
-                .child(
-                    Icon::new(IconName::Menu)
-                        .xsmall()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Filter"),
-                ),
-        )
-        .child(filter_chip("Rollup", "is", &rollup.label, icon, color, cx))
-        .when(rollup.state != CheckRollupState::Absent, |el| {
-            el.child(filter_chip(
-                "Required",
-                "drives",
-                "urgency",
-                IconName::Asterisk,
-                cx.theme().muted_foreground,
-                cx,
-            ))
-        })
-        .child(div().flex_1())
-        .child(
-            h_flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py(px(4.))
-                .rounded_md()
-                .hover(|s| s.bg(cx.theme().secondary.opacity(0.5)))
-                .child(
-                    Icon::new(IconName::Settings2)
-                        .xsmall()
-                        .text_color(cx.theme().muted_foreground),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Display"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("· run history"),
-                ),
-        )
-}
-
-fn filter_chip(
-    key: &str,
-    op: &str,
-    value: &str,
-    icon: IconName,
-    icon_color: gpui_kit::Hsla,
-    cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    h_flex()
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py(px(3.))
-        .rounded_md()
-        .bg(cx.theme().secondary.opacity(0.55))
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(key.to_string()),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(op.to_string()),
-        )
-        .child(Icon::new(icon).xsmall().text_color(icon_color))
-        .child(div().text_xs().child(value.to_string()))
-}
-
-fn render_pipeline_nav(
-    pipelines: Vec<Pipeline>,
-    selected: usize,
-    scroll: UniformListScrollHandle,
-    entity: WeakEntity<ReviewDesk>,
-    cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    let count = pipelines.len();
-    v_flex()
-        .size_full()
-        .min_h_0()
-        .border_r_1()
-        .border_color(cx.theme().border)
-        .child(
-            div()
-                .px_3()
-                .py(px(8.))
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_medium()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("Pipelines"),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .relative()
-                .child(
-                    uniform_list("pipelines-b-nav", count, move |range, _, cx| {
-                        range
-                            .map(|ix| {
-                                let pipeline = &pipelines[ix];
-                                let state = aggregate_pipeline_state(&pipeline.jobs);
-                                let is_sel = ix == selected;
-                                let owner = entity.clone();
-                                let kind = kind_label(pipeline.kind);
-                                let created = relative_time(pipeline.created_at);
-                                div()
-                                    .id(SharedString::from(format!("nav-pl-{ix}")))
-                                    .w_full()
-                                    .px_3()
-                                    .py(px(7.))
-                                    .border_b_1()
-                                    .border_color(cx.theme().border.opacity(0.55))
-                                    .cursor_pointer()
-                                    .when(is_sel, |el| el.bg(cx.theme().secondary.opacity(0.4)))
-                                    .when(!is_sel, |el| {
-                                        el.hover(|s| s.bg(cx.theme().secondary.opacity(0.25)))
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        let _ = owner.update(cx, |this, cx| {
-                                            this.select_pipeline(ix, cx);
-                                        });
-                                    })
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                Icon::new(job_icon(state))
-                                                    .xsmall()
-                                                    .text_color(job_color(state, cx)),
-                                            )
-                                            .child(
-                                                v_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_0()
-                                                    .child(div().text_sm().truncate().child(
-                                                        format!(
-                                                            "{} {}",
-                                                            pipeline.name, pipeline.run_label
-                                                        ),
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(cx.theme().muted_foreground)
-                                                            .truncate()
-                                                            .child(format!("{kind} · {created}")),
-                                                    ),
-                                            ),
-                                    )
-                                    .into_any_element()
-                            })
-                            .collect()
-                    })
-                    .size_full()
-                    .track_scroll(&scroll),
-                )
-                .child(Scrollbar::vertical(&scroll)),
-        )
-}
-
-/// Detail = Issues-list UI scoped to one run, grouped by stage (default: `jobs`).
-fn render_run_detail(
-    pipeline: Option<Pipeline>,
-    pipeline_index: usize,
-    collapsed: HashSet<String>,
-    scroll: UniformListScrollHandle,
-    rerun_busy: bool,
-    entity: WeakEntity<ReviewDesk>,
-    cx: &mut Context<ReviewDesk>,
-) -> impl IntoElement {
-    let Some(pipeline) = pipeline else {
-        return empty_state("Select a Pipeline run.", cx).into_any_element();
+        LoadState::Ready(snapshot) => snapshot.clone(),
     };
-    let name = pipeline.name.clone();
-    let run_label = pipeline.run_label.clone();
-    let kind = kind_label(pipeline.kind);
-    let state = aggregate_pipeline_state(&pipeline.jobs);
-    let can_rerun = matches!(pipeline.rerun, RerunAction::Allowed(_));
-    let pipeline_id = pipeline.id.clone();
-    let rows = build_stage_rows(pipeline_index, &pipeline, &collapsed);
-    let row_count = rows.len();
-    let rows_for_list = rows;
-
+    let selected = desk
+        .pipelines_cursor
+        .resolve(snapshot.pipelines.len(), |ix| {
+            snapshot.pipelines[ix].id.clone()
+        });
+    let Some(selected) = selected else {
+        return empty(
+            "No checks",
+            "GitHub has no checks for the latest commit.",
+            cx,
+        )
+        .into_any_element();
+    };
+    let (icon, label) = rollup(&view.pipelines, cx);
+    let roomy = window.viewport_size().width >= px(1100.);
     v_flex()
         .size_full()
         .min_h_0()
         .child(
-            h_flex()
-                .w_full()
-                .px_4()
-                .py(px(8.))
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .min_w_0()
-                        .child(
-                            Icon::new(job_icon(state))
-                                .xsmall()
-                                .text_color(job_color(state, cx)),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .truncate()
-                                .child(format!("{name} {run_label}")),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(format!("{kind} · stages → jobs")),
-                        ),
-                )
-                .child(if can_rerun {
-                    let mut btn = Button::new("rerun-pipeline")
-                        .ghost()
-                        .xsmall()
-                        .label("Re-run");
-                    if rerun_busy {
-                        btn = btn.disabled(true);
-                    } else {
-                        let owner = entity.clone();
-                        btn = btn.on_click(move |_, _, cx| {
-                            let pipeline_id = pipeline_id.clone();
-                            let _ = owner.update(cx, |this, cx| {
-                                this.dispatch(Intent::RerunPipeline { pipeline_id }, cx);
-                            });
-                        });
-                    }
-                    btn.into_any_element()
-                } else {
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("display only")
-                        .into_any_element()
-                }),
+            header_bar(cx)
+                .child(icon)
+                .child(div().text_sm().child(label)),
         )
         .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .relative()
-                .child(
-                    uniform_list("pipelines-b-detail", row_count, move |range, _, cx| {
-                        range
-                            .map(|ix| match &rows_for_list[ix] {
-                                FlatRow::Group {
-                                    key,
-                                    label,
-                                    count,
-                                    state,
-                                    depth,
-                                } => group_header_row(
-                                    GroupHeader {
-                                        key,
-                                        label,
-                                        count: *count,
-                                        state: *state,
-                                        depth: *depth,
-                                        is_collapsed: collapsed.contains(key),
-                                    },
-                                    entity.clone(),
-                                    cx,
-                                )
-                                .into_any_element(),
-                                FlatRow::Job { job, depth } => {
-                                    job_issue_row(job, *depth, cx).into_any_element()
-                                }
-                            })
-                            .collect()
-                    })
-                    .size_full()
-                    .track_scroll(&scroll),
-                )
-                .child(Scrollbar::vertical(&scroll)),
+            div().flex_1().min_h_0().w_full().child(
+                h_resizable("pipelines-split")
+                    .child(
+                        resizable_panel()
+                            .size(if roomy { px(260.) } else { px(200.) })
+                            .size_range(px(200.)..px(380.))
+                            .child(render_runs(desk, &snapshot, selected, &entity)),
+                    )
+                    .child(resizable_panel().child(render_jobs(
+                        desk,
+                        &snapshot,
+                        selected,
+                        view.rerunning.clone(),
+                        &entity,
+                        cx,
+                    ))),
+            ),
         )
         .into_any_element()
 }
 
-struct GroupHeader<'a> {
-    key: &'a str,
-    label: &'a str,
-    count: usize,
-    state: Option<JobState>,
-    depth: u8,
-    is_collapsed: bool,
-}
-
-fn group_header_row(
-    group: GroupHeader<'_>,
-    entity: WeakEntity<ReviewDesk>,
-    cx: &App,
-) -> impl IntoElement {
-    let chevron = if group.is_collapsed {
-        IconName::ChevronRight
-    } else {
-        IconName::ChevronDown
-    };
-    let group_key = group.key.to_string();
-    let pt = if group.depth == 0 { 14. } else { 8. };
-
-    let mut header = h_flex().w_full().items_center().gap_2().child(
-        Icon::new(chevron)
-            .xsmall()
-            .text_color(cx.theme().muted_foreground),
-    );
-    if let Some(state) = group.state {
-        header = header.child(
-            Icon::new(job_icon(state))
-                .xsmall()
-                .text_color(job_color(state, cx)),
-        );
-    } else {
-        header = header.child(
-            Icon::new(IconName::Folder)
-                .xsmall()
-                .text_color(cx.theme().muted_foreground),
-        );
-    }
-
-    div()
-        .id(SharedString::from(format!("group-{}", group.key)))
-        .w_full()
-        .pl(px(list_row_pl(group.depth)))
-        .pr_4()
-        .pt(px(pt))
-        .pb(px(6.))
-        .cursor_pointer()
-        .rounded_md()
-        .hover(|s| s.bg(cx.theme().secondary.opacity(0.3)))
-        .on_click(move |_, _, cx| {
-            let key = group_key.clone();
-            let _ = entity.update(cx, |this, cx| {
-                this.toggle_pipelines_collapsed_group(key, cx);
-            });
-        })
-        .child(
-            header
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().text_sm().font_medium().child(group.label.to_string()))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(group.count.to_string()),
-                        ),
-                )
-                .child(div().flex_1()),
-        )
-}
-
-/// Dense Linear Issues row for a Job.
-fn job_issue_row(job: &Job, depth: u8, cx: &App) -> impl IntoElement {
-    let emphasis = job.required && matches!(job.state, JobState::Failure | JobState::Pending);
-    let can_rerun = matches!(job.rerun, RerunAction::Allowed(_));
-    let mut row = h_flex()
-        .w_full()
-        .items_center()
-        .gap_2()
-        .child(
-            h_flex()
-                .flex_none()
-                .items_center()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(14.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(job_icon(job.state))
-                                .xsmall()
-                                .text_color(job_color(job.state, cx)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(52.))
-                        .text_xs()
-                        .text_color(if job.required {
-                            cx.theme().foreground
-                        } else {
-                            cx.theme().muted_foreground
-                        })
-                        .child(if job.required { "req" } else { "opt" }),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .w(px(40.))
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("—"),
-                ),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_sm()
-                .when(emphasis, |el| el.font_medium())
-                .truncate()
-                .child(job.name.clone()),
-        );
-
-    if job.state == JobState::Failure && job.required {
-        row = row.child(
-            h_flex()
-                .items_center()
-                .justify_center()
-                .size(px(16.))
-                .rounded_full()
-                .bg(cx.theme().danger.opacity(0.85))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().danger_foreground)
-                        .child("!"),
-                ),
-        );
-    }
-
-    row = row.child(if can_rerun {
-        // Job-level Actions re-run is gated in the mapper today; keep chrome for Allowed.
-        Button::new(SharedString::from(format!("rerun-job-{}", job.id)))
-            .ghost()
-            .xsmall()
-            .label("Re-run")
-            .disabled(true)
-            .into_any_element()
-    } else {
-        div()
-            .text_xs()
-            .text_color(cx.theme().muted_foreground)
-            .child("—")
-            .into_any_element()
-    });
-
-    div()
-        .id(SharedString::from(format!("job-{}", job.id)))
-        .w_full()
-        .pl(px(list_row_pl(depth)))
-        .pr_4()
-        .py(px(7.))
-        .border_b_1()
-        .border_color(cx.theme().border.opacity(0.55))
-        .when(emphasis, |el| el.bg(cx.theme().danger.opacity(0.06)))
-        .hover(|s| s.bg(cx.theme().secondary.opacity(0.25)))
-        .child(row)
-}
-
-fn empty_state(copy: &str, cx: &mut Context<ReviewDesk>) -> impl IntoElement {
+fn render_runs(
+    desk: &ReviewDesk,
+    snapshot: &Arc<PipelinesSnapshot>,
+    selected: usize,
+    entity: &Desk,
+) -> impl IntoElement + use<> {
+    let (snapshot, entity) = (snapshot.clone(), entity.clone());
+    let rows = uniform_list("runs", snapshot.pipelines.len(), move |range, _, cx| {
+        range
+            .map(|ix| {
+                let pipeline = &snapshot.pipelines[ix];
+                let is_selected = ix == selected;
+                let (id, hover) = (pipeline.id.clone(), hovered(cx));
+                list_row(is_selected, cx)
+                    .id(ix)
+                    .h(px(48.))
+                    .px_3()
+                    .cursor_pointer()
+                    .when(!is_selected, |row| row.hover(move |row| row.bg(hover)))
+                    .on_click(act(&entity, move |desk, _, cx| {
+                        desk.pipelines_cursor.set(ix, id.clone());
+                        cx.notify();
+                    }))
+                    .child(
+                        h_flex()
+                            .size_full()
+                            .gap_2()
+                            .items_center()
+                            .child(job_icon(aggregate_pipeline_state(&pipeline.jobs), cx))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_sm().truncate().child(title(pipeline)))
+                                    .child(muted(kind(pipeline.kind), cx).truncate()),
+                            )
+                            .child(muted(age(pipeline.created_at), cx).flex_none()),
+                    )
+                    .into_any_element()
+            })
+            .collect()
+    })
+    .size_full()
+    .track_scroll(&desk.pipelines_scroll);
     v_flex()
-        .flex_1()
+        .size_full()
         .min_h_0()
-        .items_center()
-        .justify_center()
-        .px_6()
+        .child(scrolling(rows, &desk.pipelines_scroll))
+}
+
+fn render_jobs(
+    desk: &ReviewDesk,
+    snapshot: &Arc<PipelinesSnapshot>,
+    selected: usize,
+    rerunning: Option<SharedString>,
+    entity: &Desk,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let pipeline = &snapshot.pipelines[selected];
+    let state = aggregate_pipeline_state(&pipeline.jobs);
+    let running = pipeline.jobs.iter();
+    let running = running.filter(|job| job.state == JobState::Pending).count();
+    let result = match (state, running) {
+        (JobState::Pending, _) | (_, 0) => job_words(state).to_string(),
+        (_, count) => format!("{}, {count} still running", job_words(state)),
+    };
+    let header = h_flex()
+        .size_full()
+        .max_w(MAX_WIDTH)
         .gap_2()
-        .child(Icon::new(IconName::Square).text_color(cx.theme().muted_foreground))
+        .items_center()
+        .child(job_icon(state, cx))
         .child(
             div()
+                .min_w_0()
+                .truncate()
                 .text_sm()
                 .font_medium()
-                .text_color(cx.theme().foreground)
-                .child("No checks"),
+                .child(title(pipeline)),
         )
         .child(
-            div()
-                .text_sm()
-                .text_center()
-                .text_color(cx.theme().muted_foreground)
-                .child(copy.to_string()),
+            muted(
+                format!("{result}, started {}", age(pipeline.created_at)),
+                cx,
+            )
+            .flex_none(),
         )
+        .child(div().flex_1())
+        .children(
+            can_rerun_all(pipeline)
+                .then(|| rerun_button(&pipeline.id, "Re-run all", rerunning.is_some(), entity)),
+        );
+    // Room for the reason under a name, even while no job has one. The rows
+    // must not move when one fails or runs again.
+    let height = px(44.);
+    let (shown, entity) = (snapshot.clone(), entity.clone());
+    let jobs = uniform_list("jobs", pipeline.jobs.len(), move |range, _, cx| {
+        let run = &shown.pipelines[selected];
+        let jobs = &run.jobs;
+        let whole_run = rerunning.as_deref() == Some(run.id.as_str());
+        range
+            .map(|ix| {
+                let job = &jobs[ix];
+                let asked = whole_run || rerunning.as_deref() == Some(job.id.as_str());
+                render_job(job, height, asked, rerunning.is_some(), &entity, cx)
+            })
+            .collect()
+    })
+    .size_full()
+    .track_scroll(&desk.jobs_scroll);
+    v_flex()
+        .size_full()
+        .min_h_0()
+        .child(header_bar(cx).child(header))
+        .child(scrolling(jobs, &desk.jobs_scroll))
 }
 
-#[derive(Clone)]
-enum FlatRow {
-    Group {
-        key: String,
-        label: String,
-        count: usize,
-        state: Option<JobState>,
-        depth: u8,
-    },
-    Job {
-        job: Job,
-        depth: u8,
-    },
+/// Why a job failed, when GitHub says.
+fn failure(job: &Job) -> Option<&String> {
+    let failed = matches!(job.state, JobState::Failure | JobState::Error);
+    job.summary.as_ref().filter(|_| failed)
 }
 
-/// Stage groups inside one run. v1 Jobs have no stage field — one `jobs` group.
-fn build_stage_rows(
-    pipeline_index: usize,
-    pipeline: &Pipeline,
-    collapsed: &HashSet<String>,
-) -> Vec<FlatRow> {
-    let stage = "jobs";
-    let key = format!("stage:{pipeline_index}:{stage}");
-    let stage_state = aggregate_stage_state(&pipeline.jobs);
-    let mut rows = vec![FlatRow::Group {
-        key: key.clone(),
-        label: stage.to_string(),
-        count: pipeline.jobs.len(),
-        state: Some(stage_state),
-        depth: 0,
-    }];
-    if collapsed.contains(&key) {
-        return rows;
-    }
-    for job in &pipeline.jobs {
-        rows.push(FlatRow::Job {
-            job: job.clone(),
-            depth: 1,
-        });
-    }
-    rows
-}
-
-fn aggregate_stage_state(jobs: &[Job]) -> JobState {
-    if jobs
-        .iter()
-        .any(|j| j.state == JobState::Failure || j.state == JobState::Error)
-    {
-        return JobState::Failure;
-    }
-    if jobs.iter().any(|j| j.state == JobState::Pending) {
-        return JobState::Pending;
-    }
-    if !jobs.is_empty() && jobs.iter().all(|j| j.state == JobState::Skipped) {
-        return JobState::Skipped;
-    }
-    JobState::Success
-}
-
-fn kind_label(kind: PipelineKind) -> &'static str {
-    match kind {
-        PipelineKind::WorkflowRun => "workflow run",
-        PipelineKind::CheckSuite => "check suite",
-        PipelineKind::StatusContext => "status",
-    }
-}
-
-fn job_icon(state: JobState) -> IconName {
-    match state {
-        JobState::Success => IconName::CircleCheck,
-        JobState::Pending => IconName::LoaderCircle,
-        JobState::Failure | JobState::Error => IconName::CircleX,
-        JobState::Skipped => IconName::Square,
-    }
-}
-
-fn job_color(state: JobState, cx: &App) -> gpui_kit::Hsla {
-    match state {
-        JobState::Success => cx.theme().success,
-        JobState::Pending => cx.theme().warning,
-        JobState::Failure | JobState::Error => cx.theme().danger,
-        JobState::Skipped => cx.theme().muted_foreground,
-    }
-}
-
-fn rollup_icon(state: CheckRollupState) -> IconName {
-    match state {
-        CheckRollupState::Success => IconName::CircleCheck,
-        CheckRollupState::Pending => IconName::LoaderCircle,
-        CheckRollupState::Failure | CheckRollupState::Error => IconName::CircleX,
-        CheckRollupState::Absent => IconName::Square,
-    }
-}
-
-fn rollup_color(state: CheckRollupState, cx: &mut Context<ReviewDesk>) -> gpui_kit::Hsla {
-    match state {
-        CheckRollupState::Success => cx.theme().success,
-        CheckRollupState::Pending => cx.theme().warning,
-        CheckRollupState::Failure | CheckRollupState::Error => cx.theme().danger,
-        CheckRollupState::Absent => cx.theme().muted_foreground,
-    }
-}
-
-fn relative_time(at: chrono::DateTime<chrono::Utc>) -> String {
-    let now = chrono::Utc::now();
-    let Ok(delta) = now.signed_duration_since(at).to_std() else {
-        return "—".into();
+/// `asked` is whether GitHub is being asked to run this job again, and `busy`
+/// whether it is asked to run any.
+fn render_job(
+    job: &Job,
+    height: Pixels,
+    asked: bool,
+    busy: bool,
+    entity: &Desk,
+    cx: &App,
+) -> AnyElement {
+    let failed = matches!(job.state, JobState::Failure | JobState::Error);
+    // GitHub has the request and has not said that the job runs.
+    let starting =
+        asked && job.state == JobState::Pending && matches!(job.rerun, RerunAction::Allowed(_));
+    let took = match (job.state, job.started_at, job.completed_at) {
+        (JobState::Skipped, ..) | (_, None, _) => String::new(),
+        (JobState::Pending, Some(from), _) => duration(from, Utc::now()),
+        (_, Some(from), to) => to.map_or_else(String::new, |to| duration(from, to)),
     };
-    let secs = delta.as_secs();
-    if secs < 60 {
-        return "now".into();
+    let summary = failure(job).map(|summary| {
+        let full = SharedString::from(summary.clone());
+        muted(full.clone(), cx)
+            .id("summary")
+            .truncate()
+            // Shorter ones are never cut off.
+            .when(full.chars().count() > 60, |summary| {
+                summary.tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+            })
+    });
+    let group = SharedString::from(format!("job-{}", job.id));
+    list_row(false, cx)
+        // The lines between the rows end where the rows do.
+        .max_w(MAX_WIDTH + px(32.))
+        .id(group.clone())
+        .group(group.clone())
+        .h(height)
+        .px_4()
+        .child(
+            h_flex()
+                .size_full()
+                .max_w(MAX_WIDTH)
+                .gap_2()
+                .items_center()
+                .child(job_icon(job.state, cx))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_start()
+                        .child(
+                            h_flex()
+                                .max_w_full()
+                                .gap_3()
+                                .child(
+                                    h_flex()
+                                        .id("name")
+                                        .min_w_0()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .child(job.name.clone()),
+                                        )
+                                        .when_some(job.web_url.clone(), |name, url| {
+                                            name.cursor_pointer()
+                                                .hover(|name| name.underline())
+                                                .tooltip(|window, cx| {
+                                                    Tooltip::new("Open the log in your browser")
+                                                        .build(window, cx)
+                                                })
+                                                .on_click(act(entity, move |desk, _, cx| {
+                                                    desk.browse(&url, cx)
+                                                }))
+                                                .child(
+                                                    Icon::new(IconName::ExternalLink)
+                                                        .xsmall()
+                                                        .flex_none()
+                                                        .text_color(cx.theme().muted_foreground),
+                                                )
+                                        }),
+                                )
+                                .when(job.required, |row| {
+                                    row.child(muted("Required", cx).flex_none())
+                                }),
+                        )
+                        .children(summary.map(|summary| div().w_full().child(summary))),
+                )
+                .child(
+                    muted(job_words(job.state), cx)
+                        .flex_none()
+                        .w(px(84.))
+                        .text_right(),
+                )
+                .child(muted(took, cx).flex_none().w(px(56.)).text_right())
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .w(px(84.))
+                        .justify_end()
+                        // Running a job again matters most when it failed.
+                        .when(!failed && !starting, |place| {
+                            place
+                                .opacity(0.)
+                                .group_hover(group, |place| place.opacity(1.))
+                        })
+                        .children(if starting {
+                            Some(rerun_button(&job.id, "Re-running", true, entity))
+                        } else {
+                            can_rerun(job.state, &job.rerun).then(|| {
+                                let button = rerun_button(&job.id, "Re-run", busy, entity);
+                                button.tab_stop(failed)
+                            })
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
+fn rerun_button(target_id: &str, label: &'static str, busy: bool, entity: &Desk) -> Button {
+    let id = target_id.to_string();
+    Button::new(SharedString::from(format!("rerun-{target_id}")))
+        .outline()
+        .xsmall()
+        .label(label)
+        .disabled(busy)
+        .on_click({
+            let rerun = send(entity, move || Intent::Rerun {
+                target_id: id.clone(),
+            });
+            move |event, window, cx| {
+                cx.stop_propagation();
+                rerun(event, window, cx);
+            }
+        })
+}
+
+fn title(pipeline: &Pipeline) -> String {
+    format!("{} {}", pipeline.name, pipeline.run_label)
+        .trim()
+        .to_string()
+}
+
+fn kind(kind: PipelineKind) -> &'static str {
+    match kind {
+        PipelineKind::WorkflowRun => "Workflow",
+        PipelineKind::CheckSuite => "Check suite",
+        PipelineKind::StatusContext => "Commit status",
     }
-    let mins = secs / 60;
-    if mins < 60 {
-        return format!("{mins}m");
-    }
-    let hours = mins / 60;
-    if hours < 48 {
-        return format!("{hours}h");
-    }
-    let days = hours / 24;
-    if days < 14 {
-        return format!("{days}d");
-    }
-    format!("{}w", days / 7)
 }

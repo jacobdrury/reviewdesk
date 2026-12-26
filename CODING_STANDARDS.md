@@ -15,7 +15,7 @@ The product should feel immediate. Unbounded content must not lay out or paint t
 For Overview, Pull requests, and each vertical region inside a pane:
 
 - Unbounded content scrolls on one virtualized surface (`TextView::scrollable`, `list`, or `uniform_list`).
-- Overview is one composed document with one vertical scrollbar (title, meta, and body together).
+- Overview is one `list` of rows with one vertical scrollbar (title, meta, and body together).
 - Fail a fit-mode `TextView` (or other full layout) inside `overflow_y_scroll` when the content can grow without a bound.
 - Fail a pinned header or toggle that shrinks the pane into a nested **vertical** scroller for the rest of the content, unless the PR or ticket records engineer approval.
 - Fail nested **vertical** scroll regions (outer div scroll + inner vertical virtualized scroll) without that recorded approval.

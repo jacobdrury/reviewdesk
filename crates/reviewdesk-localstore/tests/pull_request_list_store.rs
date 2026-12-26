@@ -1,9 +1,9 @@
 use chrono::{TimeZone, Utc};
 use reviewdesk_core::PullRequestId;
 use reviewdesk_core::{
-    DraftFilter, LocalStore, PullRequestLabel, PullRequestListFilter, PullRequestListItem,
-    PullRequestListOptions, PullRequestListQuery, PullRequestListSort, PullRequestListSortField,
-    ReviewState, SortDirection,
+    CheckRollupState, DraftFilter, LocalStore, PullRequestFacts, PullRequestLabel,
+    PullRequestListFilter, PullRequestListItem, PullRequestListOptions, PullRequestListQuery,
+    PullRequestListSort, PullRequestListSortField, ReviewState, SortDirection,
 };
 use reviewdesk_localstore::TursoLocalStore;
 use tempfile::tempdir;
@@ -24,6 +24,14 @@ fn item(
     labels: Vec<PullRequestLabel>,
 ) -> PullRequestListItem {
     PullRequestListItem {
+        facts: PullRequestFacts {
+            checks: CheckRollupState::Failure,
+            additions: 12,
+            deletions: 3,
+            drafts: 1,
+            conflicts: true,
+            awaits_viewer: true,
+        },
         id: pr(id),
         title: title.to_string(),
         web_url: format!("https://example.com/{id}"),
@@ -211,7 +219,7 @@ async fn query_pull_requests_filters_drafts_repo_author_state_and_label() {
     );
 
     store
-        .sync_pull_requests(&[ready.clone(), draft, other_repo.clone()])
+        .sync_pull_requests(&[ready.clone(), draft.clone(), other_repo.clone()])
         .await
         .expect("sync");
 
@@ -219,6 +227,7 @@ async fn query_pull_requests_filters_drafts_repo_author_state_and_label() {
         filter: PullRequestListFilter {
             options: PullRequestListOptions {
                 include_authored: false,
+                include_reviewed: false,
                 drafts: DraftFilter::DraftsOnly,
             },
             repo_label: None,
@@ -262,7 +271,7 @@ async fn query_pull_requests_filters_drafts_repo_author_state_and_label() {
     };
     assert_eq!(
         store.query_pull_requests(&by_author).await.expect("author"),
-        vec![ready.clone()]
+        vec![draft.clone(), ready.clone()]
     );
 
     let by_state = PullRequestListQuery {

@@ -52,8 +52,11 @@ pub struct CheckRunNode {
     pub name: String,
     pub status: String,
     pub conclusion: Option<String>,
+    pub details_url: Option<String>,
     pub started_at: Option<DateTime<Utc>>,
-    pub completed_at: Option<DateTime<Utc>>, // reserved for duration display
+    pub completed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub title: Option<String>,
     pub is_required: Option<bool>,
     pub check_suite: Option<CheckSuiteNode>,
 }
@@ -91,6 +94,7 @@ pub struct LegacyStatusNode {
     pub id: String,
     pub context: String,
     pub state: String,
+    pub target_url: Option<String>,
     pub created_at: DateTime<Utc>,
     pub is_required: Option<bool>,
 }
@@ -275,6 +279,10 @@ fn map_check_run_job(run: &CheckRunNode, pull_number: u64) -> Job {
         state,
         required,
         rerun,
+        web_url: run.details_url.clone(),
+        started_at: run.started_at,
+        completed_at: run.completed_at,
+        summary: run.title.clone().filter(|title| !title.is_empty()),
     }
 }
 
@@ -290,6 +298,10 @@ fn map_legacy_job(status: &LegacyStatusNode, pull_number: u64) -> Job {
         rerun: RerunAction::Gated {
             reason: "Legacy status contexts cannot be re-run from Review Desk".into(),
         },
+        web_url: status.target_url.clone(),
+        started_at: None,
+        completed_at: None,
+        summary: None,
     }
 }
 

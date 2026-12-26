@@ -5,17 +5,19 @@ use reviewdesk_core::{
 };
 use turso::Connection;
 
-use crate::error::map_other;
+use crate::error::{in_transaction, map_other};
 
 pub async fn sync_notifications(
     conn: &Connection,
     threads: &[NotificationThread],
 ) -> Result<(), LocalStoreError> {
-    for thread in threads {
-        upsert_thread(conn, thread).await?;
-    }
-    reconcile(conn, threads).await?;
-    Ok(())
+    in_transaction(conn, async {
+        for thread in threads {
+            upsert_thread(conn, thread).await?;
+        }
+        reconcile(conn, threads).await
+    })
+    .await
 }
 
 async fn upsert_thread(

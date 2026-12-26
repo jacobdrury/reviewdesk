@@ -40,29 +40,20 @@ pub fn ensure_db_parent(db_path: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// One test, because the environment is shared across test threads.
     #[test]
-    fn local_store_db_path_lives_under_app_data_dir() {
+    fn data_dir_override_is_used_and_must_not_be_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         let data = dir.path().join("data");
-        // SAFETY: test runs serially; only this thread touches the override env var.
-        unsafe {
-            std::env::set_var(DATA_DIR_ENV, data.to_str().expect("utf8"));
-        }
-        let db = local_store_db_path().expect("path");
-        assert_eq!(db, data.join(DB_FILE_NAME));
-        unsafe {
-            std::env::remove_var(DATA_DIR_ENV);
-        }
-    }
+        // SAFETY: no other test reads or writes this variable.
+        unsafe { std::env::set_var(DATA_DIR_ENV, &data) };
+        assert_eq!(local_store_db_path(), Ok(data.join(DB_FILE_NAME)));
 
-    #[test]
-    fn empty_override_is_rejected() {
-        unsafe {
-            std::env::set_var(DATA_DIR_ENV, "");
-        }
+        // SAFETY: as above.
+        unsafe { std::env::set_var(DATA_DIR_ENV, "") };
         assert!(app_data_dir().is_err());
-        unsafe {
-            std::env::remove_var(DATA_DIR_ENV);
-        }
+
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(DATA_DIR_ENV) };
     }
 }

@@ -47,13 +47,13 @@ pub const VIEW_ID_BY_PROJECT: &str = "by-project";
 pub enum ViewKind {
     /// Built-in **All PRs**: always present, undeletable, unrenamable, reorderable.
     Builtin,
-    /// Seeded View (Needs my review / Mine / Drafts / By project); deletable and renamable.
+    /// Seeded View (Needs my review / Mine / Drafts / By repository); deletable and renamable.
     Seed,
     /// User-created View.
     User,
 }
 
-/// Single group-by dimension, plus the nested **By project** mode (`repo → review status`).
+/// Single group-by dimension, plus the nested **By repository** mode (`repo → review status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewGroupBy {
@@ -63,7 +63,7 @@ pub enum ViewGroupBy {
     Author,
     ReviewState,
     Label,
-    /// By project: repository first, then review status within each repository.
+    /// By repository: repository first, then review status within each repository.
     RepoThenReviewState,
 }
 
@@ -109,9 +109,8 @@ pub enum CiStatusFilter {
 
 /// Filter criteria for a View. Dimensions AND together; multi-value fields OR within.
 ///
-/// `i_am_author` / `i_am_reviewer` bind to the single signed-in identity. In the locally
-/// cached set (authored-or-review-requested), "I am reviewer" means a row the viewer did
-/// not author.
+/// `i_am_author` / `i_am_reviewer` bind to the single signed-in identity. "I am
+/// reviewer" means that the pull request waits for the viewer's review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewFilter {
@@ -161,7 +160,7 @@ impl ViewFilter {
         if self.i_am_author && !self.authored_by_viewer(item, viewer_login) {
             return false;
         }
-        if self.i_am_reviewer && !self.reviewer_is_viewer(item, viewer_login) {
+        if self.i_am_reviewer && !item.facts.awaits_viewer {
             return false;
         }
         if !self.draft_allows(item) {
@@ -201,10 +200,6 @@ impl ViewFilter {
 
     fn authored_by_viewer(&self, item: &PullRequestListItem, viewer_login: Option<&str>) -> bool {
         viewer_login.is_some_and(|login| item.author_login == login)
-    }
-
-    fn reviewer_is_viewer(&self, item: &PullRequestListItem, viewer_login: Option<&str>) -> bool {
-        viewer_login.is_some_and(|login| item.author_login != login)
     }
 
     fn draft_allows(&self, item: &PullRequestListItem) -> bool {
@@ -291,7 +286,7 @@ impl View {
             },
             View {
                 id: ViewId::new(VIEW_ID_DRAFTS),
-                name: "Drafts".to_string(),
+                name: "My drafts".to_string(),
                 kind: ViewKind::Seed,
                 position: 3,
                 filter: ViewFilter {
@@ -304,7 +299,7 @@ impl View {
             },
             View {
                 id: ViewId::new(VIEW_ID_BY_PROJECT),
-                name: "By project".to_string(),
+                name: "By repository".to_string(),
                 kind: ViewKind::Seed,
                 position: 4,
                 filter: ViewFilter::default(),
@@ -324,6 +319,7 @@ mod tests {
 
     fn item(id: &str, author: &str, draft: bool) -> PullRequestListItem {
         PullRequestListItem {
+            facts: Default::default(),
             id: PullRequestId::new(id).unwrap(),
             title: format!("Title {id}"),
             web_url: format!("https://example.test/{id}"),
@@ -365,17 +361,22 @@ mod tests {
     }
 
     #[test]
-    fn i_am_reviewer_means_not_authored_by_me() {
+    fn i_am_reviewer_means_waiting_for_my_review() {
         let filter = ViewFilter {
             i_am_reviewer: true,
             drafts: DraftFilter::ReadyOnly,
             ..ViewFilter::default()
         };
-        assert!(filter.matches(&item("acme/widgets#1", "alice", false), Some("me"), now()));
-        // Authored by me: not a review request.
-        assert!(!filter.matches(&item("acme/widgets#2", "me", false), Some("me"), now()));
+        let mut asked = item("acme/widgets#1", "alice", false);
+        asked.facts.awaits_viewer = true;
+        assert!(filter.matches(&asked, Some("me"), now()));
         // Ready-only excludes drafts.
-        assert!(!filter.matches(&item("acme/widgets#3", "alice", true), Some("me"), now()));
+        asked.is_draft = true;
+        assert!(!filter.matches(&asked, Some("me"), now()));
+        // Reviewed already, and still in the list.
+        let reviewed = item("acme/widgets#2", "alice", false);
+        assert!(!filter.matches(&reviewed, Some("me"), now()));
+        assert!(ViewFilter::default().matches(&reviewed, Some("me"), now()));
     }
 
     #[test]

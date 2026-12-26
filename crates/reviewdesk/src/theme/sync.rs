@@ -6,10 +6,7 @@ use gpui_kit::{Anchor, App};
 use serde_json::Value;
 
 use super::adapter::{AdaptError, adapt_zed_family};
-use super::fallback::{FALLBACK_THEME_NAME, fallback_one_dark};
-
-const DEFAULT_LIGHT_THEME: &str = "One Light";
-const DEFAULT_DARK_THEME: &str = "One Dark";
+use super::fallback::{fallback_theme, fallback_theme_name};
 
 /// System appearance for dynamic `{mode, light, dark}` settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,13 +80,13 @@ pub struct SyncResult {
 /// be resolved → Fallback + [`ToastIntent::MissingTheme`].
 pub fn sync_theme(inputs: SyncInputs<'_>) -> SyncResult {
     if !inputs.zed_present || inputs.settings_text.is_none() {
-        return silent_fallback();
+        return fallback(inputs.system_appearance, ToastIntent::None);
     }
 
     let settings_text = inputs.settings_text.expect("checked above");
     let Some(theme_name) = resolve_active_theme_name(settings_text, inputs.system_appearance)
     else {
-        return silent_fallback();
+        return fallback(inputs.system_appearance, ToastIntent::None);
     };
 
     match lookup_theme(&theme_name, &inputs.discovery) {
@@ -99,27 +96,20 @@ pub fn sync_theme(inputs: SyncInputs<'_>) -> SyncResult {
             used_fallback: false,
             toast: ToastIntent::None,
         },
-        None => missing_theme_fallback(theme_name),
+        None => fallback(
+            inputs.system_appearance,
+            ToastIntent::MissingTheme { name: theme_name },
+        ),
     }
 }
 
-fn silent_fallback() -> SyncResult {
-    let config = fallback_one_dark().expect("vendored One Dark must adapt");
+fn fallback(appearance: Appearance, toast: ToastIntent) -> SyncResult {
+    let config = fallback_theme(appearance).expect("vendored One themes must adapt");
     SyncResult {
-        theme_name: FALLBACK_THEME_NAME.to_string(),
+        theme_name: fallback_theme_name(appearance).to_string(),
         config,
         used_fallback: true,
-        toast: ToastIntent::None,
-    }
-}
-
-fn missing_theme_fallback(name: String) -> SyncResult {
-    let config = fallback_one_dark().expect("vendored One Dark must adapt");
-    SyncResult {
-        theme_name: FALLBACK_THEME_NAME.to_string(),
-        config,
-        used_fallback: true,
-        toast: ToastIntent::MissingTheme { name },
+        toast,
     }
 }
 
@@ -150,9 +140,9 @@ pub fn resolve_active_theme_name(settings_text: &str, appearance: Appearance) ->
     };
 
     let (key, default) = if use_dark {
-        ("dark", DEFAULT_DARK_THEME)
+        ("dark", fallback_theme_name(Appearance::Dark))
     } else {
-        ("light", DEFAULT_LIGHT_THEME)
+        ("light", fallback_theme_name(Appearance::Light))
     };
 
     Some(
@@ -165,8 +155,8 @@ pub fn resolve_active_theme_name(settings_text: &str, appearance: Appearance) ->
 
 fn default_theme_name(appearance: Appearance) -> &'static str {
     match appearance {
-        Appearance::Dark => DEFAULT_DARK_THEME,
-        Appearance::Light => DEFAULT_LIGHT_THEME,
+        Appearance::Dark => fallback_theme_name(Appearance::Dark),
+        Appearance::Light => fallback_theme_name(Appearance::Light),
     }
 }
 
@@ -220,19 +210,20 @@ pub fn apply_sync_result(cx: &mut App, result: &SyncResult) {
     Theme::update(cx, |theme| {
         theme.apply_config(&config);
     });
+    crate::code_colors::install(cx);
 }
 
 /// Human-readable toast message for a missing theme name.
-pub fn missing_theme_toast_message(name: &str) -> String {
-    format!("Theme \"{name}\" not found. Using {FALLBACK_THEME_NAME}.")
+pub fn missing_theme_toast_message(name: &str, used: &str) -> String {
+    format!("Theme \"{name}\" not found. Using {used}.")
 }
 
 /// Marker so repeated missing-theme toasts replace instead of stacking.
 struct MissingThemeToast;
 
 /// Warning toast for an unresolved settings theme name (stable id, top-right).
-pub fn missing_theme_notification(name: &str) -> Notification {
-    Notification::warning(missing_theme_toast_message(name))
+pub fn missing_theme_notification(name: &str, used: &str) -> Notification {
+    Notification::warning(missing_theme_toast_message(name, used))
         .id::<MissingThemeToast>()
         .placement(Anchor::TopRight)
 }
@@ -379,10 +370,10 @@ mod tests {
         for (name, inputs) in cases {
             let result = sync_theme(inputs);
             assert!(result.used_fallback, "{name}");
-            assert_eq!(result.theme_name, FALLBACK_THEME_NAME, "{name}");
+            assert_eq!(result.theme_name, "One Dark", "{name}");
             assert_eq!(result.toast, ToastIntent::None, "{name}");
             assert_eq!(result.config.mode, ThemeMode::Dark, "{name}");
-            assert_eq!(result.config.name.as_ref(), FALLBACK_THEME_NAME, "{name}");
+            assert_eq!(result.config.name.as_ref(), "One Dark", "{name}");
             assert!(
                 result.config.highlight.is_some(),
                 "{name}: Fallback must carry syntax highlight"
@@ -523,7 +514,7 @@ mod tests {
                     bundled_families: &[ONE_FAMILY_JSON],
                 },
                 "One Dark",
-                "#3b414dff",
+                "#282c33ff",
                 false,
                 ToastIntent::None,
             ),
@@ -571,7 +562,7 @@ mod tests {
             },
         ));
         assert!(result.used_fallback);
-        assert_eq!(result.theme_name, FALLBACK_THEME_NAME);
+        assert_eq!(result.theme_name, "One Dark");
         assert_eq!(
             result.toast,
             ToastIntent::MissingTheme {
@@ -621,7 +612,7 @@ mod tests {
     #[test]
     fn missing_theme_toast_message_names_theme() {
         assert_eq!(
-            missing_theme_toast_message("ultraViolet"),
+            missing_theme_toast_message("ultraViolet", "One Dark"),
             "Theme \"ultraViolet\" not found. Using One Dark."
         );
     }

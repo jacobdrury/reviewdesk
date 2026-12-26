@@ -52,20 +52,20 @@ jobs:
             printf '[toolchain]\nchannel = "%s"\n' "${channel:?rust pin missing from .prototools}" > rust-toolchain.toml
           fi
 
-      - uses: moonrepo/setup-toolchain@v0.6.4
+      - uses: moonrepo/setup-toolchain@v0.6.5
         with:
           auto-install: true
           # Warm ~/.proto from main so PR jobs restore the toolchain cache.
           cache-base: main
 
       # Persist Cargo registry + target/; without this, gpui-kit rebuilds cold every run.
-      - uses: Swatinem/rust-cache@v2.9.2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           shared-key: reviewdesk
           cache-on-failure: true
 
       # moon task hashes/outputs only (not the rest of .moon/cache).
-      - uses: actions/cache@v4.2.4
+      - uses: actions/cache@v6.1.0
         with:
           path: |
             .moon/cache/hashes

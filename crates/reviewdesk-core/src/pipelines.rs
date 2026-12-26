@@ -4,9 +4,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 /// Combined status-check state for the pull request head.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckRollupState {
-    /// No checks reported — neutral, not success.
+    /// No checks reported, which is not the same as success.
+    #[default]
     Absent,
     Success,
     Pending,
@@ -51,6 +52,16 @@ pub struct Job {
     pub state: JobState,
     pub required: bool,
     pub rerun: RerunAction,
+    /// The page with this job's log or report.
+    #[serde(default)]
+    pub web_url: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub completed_at: Option<DateTime<Utc>>,
+    /// What the check says about its result, such as "3 tests failed".
+    #[serde(default)]
+    pub summary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +78,7 @@ pub struct Pipeline {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckRollup {
     pub state: CheckRollupState,
-    /// Human-readable summary for chrome (e.g. "Checks failing · 1 required").
+    /// Human-readable summary for chrome (e.g. "1 required check failed").
     pub label: String,
 }
 
@@ -92,14 +103,13 @@ pub fn compute_check_rollup(jobs: &[&Job]) -> CheckRollup {
     if jobs.is_empty() {
         return CheckRollup {
             state: CheckRollupState::Absent,
-            label: "No checks yet".into(),
+            label: "No checks".into(),
         };
     }
 
     let required: Vec<_> = jobs.iter().copied().filter(|j| j.required).collect();
     let scope = if required.is_empty() { jobs } else { &required };
 
-    let any_required = !required.is_empty();
     let mut required_failed = 0usize;
     let mut required_pending = 0usize;
     let mut optional_failed = 0usize;
@@ -118,15 +128,19 @@ pub fn compute_check_rollup(jobs: &[&Job]) -> CheckRollup {
     if any_error {
         return CheckRollup {
             state: CheckRollupState::Error,
-            label: "Checks errored".into(),
+            label: "Some checks could not run".into(),
         };
     }
 
     if required_failed > 0 {
-        let label = if any_required {
-            format!("Checks failing · {required_failed} required")
-        } else {
-            "Checks failing".into()
+        let failed = match required_failed {
+            1 => "1 required check failed".to_string(),
+            count => format!("{count} required checks failed"),
+        };
+        let running = jobs.iter().filter(|job| job.state == JobState::Pending);
+        let label = match running.count() {
+            0 => failed,
+            count => format!("{failed}, {count} still running"),
         };
         return CheckRollup {
             state: CheckRollupState::Failure,
@@ -137,7 +151,7 @@ pub fn compute_check_rollup(jobs: &[&Job]) -> CheckRollup {
     if required_pending > 0 {
         return CheckRollup {
             state: CheckRollupState::Pending,
-            label: "Checks pending · required still running".into(),
+            label: "Required checks are running".into(),
         };
     }
 
@@ -157,7 +171,7 @@ pub fn compute_check_rollup(jobs: &[&Job]) -> CheckRollup {
     if scope.iter().any(|j| j.state == JobState::Pending) {
         return CheckRollup {
             state: CheckRollupState::Pending,
-            label: "Checks pending".into(),
+            label: "Checks are running".into(),
         };
     }
 
@@ -201,6 +215,10 @@ mod tests {
 
     fn job(name: &str, state: JobState, required: bool) -> Job {
         Job {
+            web_url: None,
+            started_at: None,
+            completed_at: None,
+            summary: None,
             id: name.into(),
             name: name.into(),
             state,

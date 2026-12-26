@@ -7,10 +7,10 @@ use crate::notification::{NotificationListOptions, NotificationPage, Notificatio
 use crate::patch::Patch;
 use crate::pipelines::{PipelinesSnapshot, RerunTarget};
 use crate::pull_request::PullRequestDetail;
-use crate::pull_request_list::{PullRequestListItem, PullRequestListOptions};
+use crate::pull_request_list::{PullRequestLabel, PullRequestListItem, PullRequestListOptions};
 use crate::review_threads::{
-    PendingDiffReviewComment, PullRequestThreads, ReviewSubmitEvent, ThreadId, ThreadStatus,
-    TimelineConversationComment,
+    CommentKind, PendingDiffReviewComment, PullRequestThreads, ReviewCommentId, ReviewSubmitEvent,
+    ThreadId, ThreadStatus, TimelineConversationComment,
 };
 
 /// Host that exposes pull requests, their patches, and the notification Inbox.
@@ -54,6 +54,52 @@ pub trait Provider: Send + Sync {
         comment: PendingDiffReviewComment,
     ) -> Result<PullRequestThreads, ProviderError>;
 
+    /// Replaces the body of a draft on the viewer's Pending review.
+    async fn update_pending_review_comment(
+        &self,
+        id: &PullRequestId,
+        comment_id: &ReviewCommentId,
+        body: &str,
+    ) -> Result<PullRequestThreads, ProviderError> {
+        let _ = (id, comment_id, body);
+        Err(ProviderError::other("draft edit not supported"))
+    }
+
+    /// Removes one draft from the viewer's Pending review.
+    async fn delete_pending_review_comment(
+        &self,
+        id: &PullRequestId,
+        comment_id: &ReviewCommentId,
+    ) -> Result<PullRequestThreads, ProviderError> {
+        let _ = (id, comment_id);
+        Err(ProviderError::other("draft delete not supported"))
+    }
+
+    /// Replaces the body of a comment that everyone sees already.
+    async fn update_posted_comment(
+        &self,
+        id: &PullRequestId,
+        comment_id: &ReviewCommentId,
+        kind: CommentKind,
+        body: &str,
+    ) -> Result<PullRequestThreads, ProviderError> {
+        let _ = (id, comment_id, kind, body);
+        Err(ProviderError::other("comment edit not supported"))
+    }
+
+    /// Removes a comment that everyone sees already.
+    async fn delete_posted_comment(
+        &self,
+        id: &PullRequestId,
+        comment_id: &ReviewCommentId,
+        kind: CommentKind,
+    ) -> Result<PullRequestThreads, ProviderError> {
+        let _ = (id, comment_id, kind);
+        Err(ProviderError::other("comment delete not supported"))
+    }
+
+    /// Submits the Pending review, or publishes a review with no drafts when
+    /// the viewer has none.
     async fn submit_pending_review(
         &self,
         id: &PullRequestId,
@@ -65,6 +111,27 @@ pub trait Provider: Send + Sync {
         &self,
         id: &PullRequestId,
     ) -> Result<PullRequestThreads, ProviderError>;
+
+    /// Every label of the repository that `id` is in.
+    async fn repository_labels(
+        &self,
+        id: &PullRequestId,
+    ) -> Result<Vec<PullRequestLabel>, ProviderError> {
+        let _ = id;
+        Err(ProviderError::other("label list not supported"))
+    }
+
+    /// The text of the file `path` with the changes of `id`.
+    async fn file_text(&self, id: &PullRequestId, path: &str) -> Result<String, ProviderError> {
+        let _ = (id, path);
+        Err(ProviderError::other("file text not supported"))
+    }
+
+    /// Every branch of the repository that `id` is in.
+    async fn repository_branches(&self, id: &PullRequestId) -> Result<Vec<String>, ProviderError> {
+        let _ = id;
+        Err(ProviderError::other("branch list not supported"))
+    }
 
     async fn set_pull_request_labels(
         &self,
@@ -118,6 +185,17 @@ pub trait Provider: Send + Sync {
     ) -> Result<(), ProviderError> {
         let _ = (id, is_draft);
         Err(ProviderError::other("draft toggle not supported"))
+    }
+
+    /// Replaces the description, unless it is no longer `before`.
+    async fn set_pull_request_body(
+        &self,
+        id: &PullRequestId,
+        before: &str,
+        after: &str,
+    ) -> Result<(), ProviderError> {
+        let _ = (id, before, after);
+        Err(ProviderError::other("description write not supported"))
     }
 
     async fn set_pull_request_base(

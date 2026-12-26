@@ -1,7 +1,11 @@
 //! Provider write-through orchestration for Metadata manage mutations.
 
-use reviewdesk_core::{MergeMethod, Provider, ProviderError, PullRequestDetail, PullRequestId};
+use reviewdesk_core::{
+    Assignee, MergeMethod, Provider, ProviderError, PullRequestDetail, PullRequestId,
+    PullRequestLabel, Reviewer, ReviewerStatus,
+};
 
+use crate::messages::short_repo;
 use crate::sync::AppLocalStore;
 
 /// Metadata manage mutation the app orchestration layer executes.
@@ -14,8 +18,199 @@ pub enum MetadataWrite {
     RerequestReviewer(String),
     SetDraft(bool),
     SetBaseRef(String),
+    /// The description, which must still be `before` at the Provider.
+    SetBody {
+        before: String,
+        after: String,
+    },
     Merge(MergeMethod),
-    SetAutoMerge { enabled: bool, method: MergeMethod },
+    SetAutoMerge {
+        enabled: bool,
+        method: MergeMethod,
+    },
+}
+
+/// Which task a new description checks or clears.
+fn task_message(before: &str, after: &str) -> Option<String> {
+    let mut lines = before.lines().zip(after.lines());
+    let (_, line) = lines.find(|(before, after)| before != after)?;
+    let (mark, task) = line.split_once("] ")?;
+    let verb = if mark.ends_with('x') {
+        "Checked"
+    } else {
+        "Cleared"
+    };
+    Some(format!("{verb} “{}”", task.trim()))
+}
+
+impl MetadataWrite {
+    /// Shows the result before the Provider answers.
+    ///
+    /// Merging waits, because the Provider may still refuse it. `known_labels`
+    /// supplies colors for labels this pull request did not have yet.
+    pub fn apply_optimistically(
+        &self,
+        detail: &mut PullRequestDetail,
+        known_labels: &[PullRequestLabel],
+    ) {
+        match self {
+            Self::SetLabels(names) => {
+                let current = std::mem::take(&mut detail.labels);
+                detail.labels = names
+                    .iter()
+                    .map(|name| {
+                        current
+                            .iter()
+                            .chain(known_labels)
+                            .find(|label| label.name == *name)
+                            .cloned()
+                            .unwrap_or_else(|| PullRequestLabel {
+                                name: name.clone(),
+                                color: String::new(),
+                            })
+                    })
+                    .collect();
+            }
+            Self::SetAssignees(logins) => {
+                let current = std::mem::take(&mut detail.assignees);
+                detail.assignees = logins
+                    .iter()
+                    .map(|login| {
+                        current
+                            .iter()
+                            .find(|assignee| assignee.login == *login)
+                            .cloned()
+                            .unwrap_or_else(|| Assignee {
+                                login: login.clone(),
+                                avatar_url: None,
+                            })
+                    })
+                    .collect();
+            }
+            Self::RequestReviewer(login) => {
+                if !detail.reviewers.iter().any(|r| r.login == *login) {
+                    detail.reviewers.push(Reviewer {
+                        login: login.clone(),
+                        avatar_url: None,
+                        status: ReviewerStatus::Waiting,
+                    });
+                }
+            }
+            Self::RerequestReviewer(login) => {
+                for reviewer in detail.reviewers.iter_mut().filter(|r| r.login == *login) {
+                    reviewer.status = ReviewerStatus::Waiting;
+                }
+            }
+            Self::RemoveReviewer(login) => detail.reviewers.retain(|r| r.login != *login),
+            Self::SetDraft(is_draft) => detail.is_draft = *is_draft,
+            Self::SetBaseRef(base) => detail.base_ref.clone_from(base),
+            Self::SetBody { after, .. } => detail.body.clone_from(after),
+            Self::SetAutoMerge { enabled, method } => {
+                detail.auto_merge = enabled.then_some(*method);
+            }
+            Self::Merge(_) => {}
+        }
+    }
+
+    /// What to say about a change that is easy to make by accident, and the
+    /// write that takes it back. `detail` is the pull request before it.
+    pub fn inverse(&self, detail: &PullRequestDetail) -> Option<(String, Self)> {
+        let removed = |before: &[String], after: &[String]| {
+            before.iter().find(|name| !after.contains(name)).cloned()
+        };
+        // The toast can outlive the page it came from, so it says which one.
+        let what = short_repo(detail.id.as_str());
+        match self {
+            Self::SetLabels(after) => {
+                let before: Vec<_> = detail.labels.iter().map(|l| l.name.clone()).collect();
+                let name = removed(&before, after)?;
+                Some((
+                    format!("Removed “{name}” from {what}"),
+                    Self::SetLabels(before),
+                ))
+            }
+            Self::SetAssignees(after) => {
+                let before: Vec<_> = detail.assignees.iter().map(|a| a.login.clone()).collect();
+                let login = removed(&before, after)?;
+                Some((
+                    format!("Unassigned {login} from {what}"),
+                    Self::SetAssignees(before),
+                ))
+            }
+            Self::RemoveReviewer(login) => Some((
+                format!("Removed {login} from {what}"),
+                Self::RequestReviewer(login.clone()),
+            )),
+            Self::SetDraft(true) => Some((format!("{what} is a draft now"), Self::SetDraft(false))),
+            Self::SetDraft(false) => {
+                Some((format!("{what} is ready for review"), Self::SetDraft(true)))
+            }
+            Self::SetBaseRef(base) => Some((
+                format!("{what} merges into {base} now"),
+                Self::SetBaseRef(detail.base_ref.clone()),
+            )),
+            Self::SetAutoMerge { enabled, method } => {
+                let message = if *enabled {
+                    format!("{what} will {} when ready", merge_words(*method))
+                } else {
+                    format!("Auto-merge is off for {what}")
+                };
+                let before = Self::SetAutoMerge {
+                    enabled: detail.auto_merge.is_some(),
+                    method: detail.auto_merge.unwrap_or(*method),
+                };
+                (before != *self).then_some((message, before))
+            }
+            Self::RequestReviewer(_) | Self::RerequestReviewer(_) | Self::Merge(_) => None,
+            Self::SetBody { before, after } => Some((
+                task_message(before, after)?,
+                Self::SetBody {
+                    before: after.clone(),
+                    after: before.clone(),
+                },
+            )),
+        }
+    }
+
+    /// Confirmation for a change that shows at once but is easy to miss.
+    pub fn started_message(&self) -> Option<String> {
+        match self {
+            Self::RerequestReviewer(login) => Some(format!("Asked {login} to review again")),
+            _ => None,
+        }
+    }
+
+    /// Confirmation once the Provider has made the change.
+    pub fn success_message(&self, id: &PullRequestId) -> Option<String> {
+        match self {
+            Self::Merge(_) => Some(format!("Merged {}", short_repo(id.as_str()))),
+            _ => None,
+        }
+    }
+
+    pub fn failure_message(&self) -> &'static str {
+        match self {
+            Self::SetLabels(_) => "Could not change the labels",
+            Self::SetAssignees(_) => "Could not change the assignees",
+            Self::RequestReviewer(_) | Self::RerequestReviewer(_) => "Could not request the review",
+            Self::RemoveReviewer(_) => "Could not remove the reviewer",
+            Self::SetDraft(true) => "Could not convert to draft",
+            Self::SetDraft(false) => "Could not mark as ready",
+            Self::SetBaseRef(_) => "Could not change the base branch",
+            Self::SetBody { .. } => "Could not change the description",
+            Self::Merge(_) => "Could not merge",
+            Self::SetAutoMerge { .. } => "Could not change auto-merge",
+        }
+    }
+}
+
+/// What merging this way does, after "will".
+pub fn merge_words(method: MergeMethod) -> &'static str {
+    match method {
+        MergeMethod::Squash => "squash and merge",
+        MergeMethod::Merge => "merge",
+        MergeMethod::Rebase => "rebase and merge",
+    }
 }
 
 /// Call Provider → write-through LocalStore on success → targeted refetch (refetch wins).
@@ -65,6 +260,9 @@ async fn run_provider_write(
         }
         MetadataWrite::SetDraft(is_draft) => provider.set_pull_request_draft(id, *is_draft).await,
         MetadataWrite::SetBaseRef(base) => provider.set_pull_request_base(id, base).await,
+        MetadataWrite::SetBody { before, after } => {
+            provider.set_pull_request_body(id, before, after).await
+        }
         MetadataWrite::Merge(method) => provider.merge_pull_request(id, *method).await,
         MetadataWrite::SetAutoMerge { enabled, method } => {
             provider
@@ -90,7 +288,7 @@ async fn sync_list_row_from_detail(
     row.labels = detail.labels.clone();
     row.web_url = detail.web_url.clone();
     store
-        .sync_pull_requests(&[row])
+        .put_pull_request_list_item(&row)
         .await
         .map_err(|e| ProviderError::other(e.to_string()))?;
     Ok(())
@@ -127,6 +325,13 @@ mod tests {
         async fn sync_pull_requests(
             &self,
             _items: &[PullRequestListItem],
+        ) -> Result<(), LocalStoreError> {
+            Ok(())
+        }
+
+        async fn put_pull_request_list_item(
+            &self,
+            _item: &PullRequestListItem,
         ) -> Result<(), LocalStoreError> {
             Ok(())
         }
@@ -254,6 +459,21 @@ mod tests {
             _id: &PullRequestId,
         ) -> Result<Option<reviewdesk_core::PipelinesSnapshot>, LocalStoreError> {
             Ok(None)
+        }
+
+        async fn put_viewed_files(
+            &self,
+            _id: &PullRequestId,
+            _files: &reviewdesk_core::ViewedFiles,
+        ) -> Result<(), LocalStoreError> {
+            Ok(())
+        }
+
+        async fn get_viewed_files(
+            &self,
+            _id: &PullRequestId,
+        ) -> Result<reviewdesk_core::ViewedFiles, LocalStoreError> {
+            Ok(Default::default())
         }
     }
 
@@ -443,6 +663,7 @@ mod tests {
                 color: "ff0000".into(),
             }],
             web_url: "https://example.test".into(),
+            created_at: None,
             reviewers: Vec::new(),
             assignees: Vec::new(),
             head_ref: "feature".into(),
@@ -450,7 +671,7 @@ mod tests {
             review_decision: ReviewDecision::ReviewRequired,
             mergeable: reviewdesk_core::MergeableState::Mergeable,
             state: reviewdesk_core::PullRequestState::Open,
-            auto_merge_enabled,
+            auto_merge: auto_merge_enabled.then_some(MergeMethod::Squash),
             codeowners_rules: Vec::new(),
             write_capabilities: MetadataWriteCapabilities {
                 labels: true,
@@ -608,13 +829,13 @@ mod tests {
         .await
         .expect("auto-merge");
 
-        assert!(result.auto_merge_enabled);
+        assert!(result.auto_merge.is_some());
         let cached = store
             .get_pull_request_detail(&id)
             .await
             .expect("get")
             .expect("row");
-        assert!(cached.auto_merge_enabled);
+        assert!(cached.auto_merge.is_some());
     }
 
     #[tokio::test]
@@ -655,7 +876,53 @@ mod tests {
             .await
             .expect("get")
             .expect("row");
-        assert!(!cached.auto_merge_enabled);
+        assert!(cached.auto_merge.is_none());
         assert_eq!(cached.title, "seed");
+    }
+
+    #[tokio::test]
+    async fn saving_metadata_keeps_the_other_rows_in_the_list() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("reviewdesk.db");
+        let inner = Arc::new(TursoLocalStore::open(&db_path).await.expect("open store"));
+        let store = AppLocalStore::new(inner);
+        let row = |raw: &str| PullRequestListItem {
+            facts: Default::default(),
+            id: pr_id(raw),
+            title: "before".into(),
+            web_url: String::new(),
+            updated_at: chrono::Utc::now(),
+            author_login: "alice".into(),
+            author_avatar_url: None,
+            repo_label: "acme/widgets".into(),
+            labels: Vec::new(),
+            review_state: reviewdesk_core::ReviewState::Pending,
+            is_draft: false,
+        };
+        store
+            .sync_pull_requests(&[row("acme/widgets#1"), row("acme/widgets#2")])
+            .await
+            .expect("seed");
+        let provider = StubProvider {
+            fetch_count: StdMutex::new(0),
+            write_through_title: "after".into(),
+            refetch_title: "after".into(),
+            fail_write: false,
+            fail_auto_merge: false,
+            write_through_auto_merge: false,
+            refetch_auto_merge: false,
+        };
+        let write = MetadataWrite::SetLabels(vec!["bug".into()]);
+        apply_metadata_write(&provider, &store, &pr_id("acme/widgets#1"), write)
+            .await
+            .expect("write");
+
+        let rows = store
+            .query_pull_requests(&reviewdesk_core::PullRequestListQuery::default())
+            .await
+            .expect("query");
+        let mut titles: Vec<_> = rows.iter().map(|row| row.title.as_str()).collect();
+        titles.sort_unstable();
+        assert_eq!(titles, ["after", "before"]);
     }
 }

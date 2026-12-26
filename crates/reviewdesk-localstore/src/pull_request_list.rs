@@ -2,25 +2,31 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use reviewdesk_core::{
-    DraftFilter, LocalStoreError, PullRequestLabel, PullRequestListItem, PullRequestListQuery,
-    PullRequestListSortField, ReviewState, SortDirection,
+    CheckRollupState, DraftFilter, LocalStoreError, PullRequestFacts, PullRequestLabel,
+    PullRequestListItem, PullRequestListQuery, PullRequestListSortField, ReviewState,
+    SortDirection,
 };
 use turso::Connection;
 
-use crate::error::map_other;
+use crate::error::{in_transaction, map_other};
 
 pub async fn sync_pull_requests(
     conn: &Connection,
     items: &[PullRequestListItem],
 ) -> Result<(), LocalStoreError> {
-    for item in items {
-        upsert_item(conn, item).await?;
-    }
-    reconcile(conn, items).await?;
-    Ok(())
+    in_transaction(conn, async {
+        for item in items {
+            upsert_item(conn, item).await?;
+        }
+        reconcile(conn, items).await
+    })
+    .await
 }
 
-async fn upsert_item(conn: &Connection, item: &PullRequestListItem) -> Result<(), LocalStoreError> {
+pub async fn upsert_item(
+    conn: &Connection,
+    item: &PullRequestListItem,
+) -> Result<(), LocalStoreError> {
     let review_state = encode_review_state(item.review_state);
     let updated_at = item.updated_at.to_rfc3339();
     let is_draft = if item.is_draft { 1i64 } else { 0 };
@@ -28,8 +34,9 @@ async fn upsert_item(conn: &Connection, item: &PullRequestListItem) -> Result<()
     conn.execute(
         "
 insert into reviewdesk_pull_request_list_items (
-    id, title, web_url, updated_at, author_login, author_avatar_url, repo_label, review_state, is_draft
-) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    id, title, web_url, updated_at, author_login, author_avatar_url, repo_label, review_state, is_draft,
+    checks, additions, deletions, drafts, conflicts, awaits_viewer
+) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
 on conflict(id) do update set
     title = excluded.title,
     web_url = excluded.web_url,
@@ -38,7 +45,13 @@ on conflict(id) do update set
     author_avatar_url = excluded.author_avatar_url,
     repo_label = excluded.repo_label,
     review_state = excluded.review_state,
-    is_draft = excluded.is_draft
+    is_draft = excluded.is_draft,
+    checks = excluded.checks,
+    additions = excluded.additions,
+    deletions = excluded.deletions,
+    drafts = excluded.drafts,
+    conflicts = excluded.conflicts,
+    awaits_viewer = excluded.awaits_viewer
 ",
         (
             item.id.as_str(),
@@ -50,6 +63,12 @@ on conflict(id) do update set
             item.repo_label.as_str(),
             review_state.as_str(),
             is_draft,
+            encode_checks(item.facts.checks),
+            i64::from(item.facts.additions),
+            i64::from(item.facts.deletions),
+            i64::from(item.facts.drafts),
+            i64::from(item.facts.conflicts),
+            i64::from(item.facts.awaits_viewer),
         ),
     )
     .await
@@ -188,7 +207,7 @@ fn build_list_sql(
     };
 
     let sql = format!(
-        "select id, title, web_url, updated_at, author_login, author_avatar_url, repo_label, review_state, is_draft from reviewdesk_pull_request_list_items{where_sql} order by {order}"
+        "select id, title, web_url, updated_at, author_login, author_avatar_url, repo_label, review_state, is_draft, checks, additions, deletions, drafts, conflicts, awaits_viewer from reviewdesk_pull_request_list_items{where_sql} order by {order}"
     );
 
     Ok((sql, params))
@@ -287,6 +306,14 @@ fn row_to_pull_request_list_item(
         labels: Vec::new(),
         review_state,
         is_draft,
+        facts: PullRequestFacts {
+            checks: decode_checks(&value_to_string(&column(row, 9)?)?),
+            additions: count(row, 10)?,
+            deletions: count(row, 11)?,
+            drafts: count(row, 12)?,
+            conflicts: count(row, 13)? != 0,
+            awaits_viewer: count(row, 14)? != 0,
+        },
     };
 
     Ok((item, id))
@@ -305,6 +332,38 @@ fn optional_string(value: turso::Value) -> Result<Option<String>, LocalStoreErro
     match value {
         turso::Value::Null => Ok(None),
         other => Ok(Some(value_to_string(&other)?)),
+    }
+}
+
+fn column(row: &turso::Row, ix: usize) -> Result<turso::Value, LocalStoreError> {
+    row.get_value(ix)
+        .map_err(|e| LocalStoreError::other(e.to_string()))
+}
+
+fn count(row: &turso::Row, ix: usize) -> Result<u32, LocalStoreError> {
+    match column(row, ix)? {
+        turso::Value::Integer(value) => Ok(u32::try_from(value).unwrap_or_default()),
+        _ => Err(LocalStoreError::other("unexpected column type")),
+    }
+}
+
+fn encode_checks(checks: CheckRollupState) -> &'static str {
+    match checks {
+        CheckRollupState::Absent => "absent",
+        CheckRollupState::Success => "success",
+        CheckRollupState::Pending => "pending",
+        CheckRollupState::Failure => "failure",
+        CheckRollupState::Error => "error",
+    }
+}
+
+fn decode_checks(raw: &str) -> CheckRollupState {
+    match raw {
+        "success" => CheckRollupState::Success,
+        "pending" => CheckRollupState::Pending,
+        "failure" => CheckRollupState::Failure,
+        "error" => CheckRollupState::Error,
+        _ => CheckRollupState::Absent,
     }
 }
 

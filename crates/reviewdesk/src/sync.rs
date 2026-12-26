@@ -6,7 +6,7 @@ use reviewdesk_core::{
     LocalStore, LocalStoreError, NotificationListOptions, NotificationQuery, NotificationThread,
     NotificationThreadId, Patch, PipelinesSnapshot, Provider, ProviderError, PullRequestDetail,
     PullRequestId, PullRequestListItem, PullRequestListOptions, PullRequestListQuery,
-    PullRequestThreads, RerunTarget, View, ViewId,
+    PullRequestThreads, RerunTarget, View, ViewId, ViewedFiles,
 };
 
 use crate::review_session::InboxSyncOutcome;
@@ -70,6 +70,23 @@ impl AppLocalStore {
     ) -> Result<Option<PipelinesSnapshot>, LocalStoreError> {
         let _guard = self.store_lock.lock().await;
         self.inner.get_pipelines(id).await
+    }
+
+    pub async fn get_viewed_files(
+        &self,
+        id: &PullRequestId,
+    ) -> Result<ViewedFiles, LocalStoreError> {
+        let _guard = self.store_lock.lock().await;
+        self.inner.get_viewed_files(id).await
+    }
+
+    pub async fn put_viewed_files(
+        &self,
+        id: &PullRequestId,
+        files: &ViewedFiles,
+    ) -> Result<(), LocalStoreError> {
+        let _guard = self.store_lock.lock().await;
+        self.inner.put_viewed_files(id, files).await
     }
 
     pub async fn list_views(&self) -> Result<Vec<View>, LocalStoreError> {
@@ -136,14 +153,6 @@ impl AppLocalStore {
         self.list_views().await
     }
 
-    async fn sync_pull_requests_locked(
-        &self,
-        items: &[PullRequestListItem],
-    ) -> Result<(), LocalStoreError> {
-        let _guard = self.store_lock.lock().await;
-        self.inner.sync_pull_requests(items).await
-    }
-
     pub async fn put_pull_request_detail(
         &self,
         detail: &PullRequestDetail,
@@ -156,17 +165,19 @@ impl AppLocalStore {
         &self,
         items: &[PullRequestListItem],
     ) -> Result<(), LocalStoreError> {
-        self.sync_pull_requests_locked(items).await
+        let _guard = self.store_lock.lock().await;
+        self.inner.sync_pull_requests(items).await
     }
 
-    async fn put_pull_request_detail_locked(
+    pub async fn put_pull_request_list_item(
         &self,
-        detail: &PullRequestDetail,
+        item: &PullRequestListItem,
     ) -> Result<(), LocalStoreError> {
-        self.put_pull_request_detail(detail).await
+        let _guard = self.store_lock.lock().await;
+        self.inner.put_pull_request_list_item(item).await
     }
 
-    async fn put_patch_locked(
+    pub async fn put_patch(
         &self,
         id: &PullRequestId,
         patch: &Patch,
@@ -175,7 +186,7 @@ impl AppLocalStore {
         self.inner.put_patch(id, patch).await
     }
 
-    async fn put_pipelines_locked(
+    pub async fn put_pipelines(
         &self,
         id: &PullRequestId,
         snapshot: &PipelinesSnapshot,
@@ -225,113 +236,21 @@ pub async fn sync_pull_requests_from_provider(
 ) -> Result<(), ProviderError> {
     let items = provider.list_pull_requests(options).await?;
     store
-        .sync_pull_requests_locked(&items)
+        .sync_pull_requests(&items)
         .await
         .map_err(|e| ProviderError::other(e.to_string()))?;
     Ok(())
 }
 
-/// Loads detail from cache, or fetches from Provider, stores, and returns it.
-pub async fn load_detail_via_store(
-    provider: &dyn Provider,
-    store: &AppLocalStore,
-    id: &PullRequestId,
-) -> Result<PullRequestDetail, ProviderError> {
-    if let Some(detail) = store
-        .get_pull_request_detail(id)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?
-    {
-        return Ok(detail);
-    }
-
-    let detail = provider.fetch_pull_request(id).await?;
-    store
-        .put_pull_request_detail_locked(&detail)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?;
-    Ok(detail)
-}
-
-/// Loads patch from cache, or fetches from Provider, stores, and returns it.
-pub async fn load_patch_via_store(
-    provider: &dyn Provider,
-    store: &AppLocalStore,
-    id: &PullRequestId,
-) -> Result<Patch, ProviderError> {
-    if let Some(patch) = store
-        .get_patch(id)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?
-    {
-        return Ok(patch);
-    }
-
-    let patch = provider.fetch_patch(id).await?;
-    store
-        .put_patch_locked(id, &patch)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?;
-    Ok(patch)
-}
-
-/// Fetches detail from the Provider, updates LocalStore, and returns it.
-pub async fn refresh_pull_request_detail(
-    provider: &dyn Provider,
-    store: &AppLocalStore,
-    id: &PullRequestId,
-) -> Result<PullRequestDetail, ProviderError> {
-    let detail = provider.fetch_pull_request(id).await?;
-    store
-        .put_pull_request_detail_locked(&detail)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?;
-    Ok(detail)
-}
-
-/// Fetches patch from the Provider, updates LocalStore, and returns it.
-pub async fn refresh_patch(
-    provider: &dyn Provider,
-    store: &AppLocalStore,
-    id: &PullRequestId,
-) -> Result<Patch, ProviderError> {
-    let patch = provider.fetch_patch(id).await?;
-    store
-        .put_patch_locked(id, &patch)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?;
-    Ok(patch)
-}
-
-pub async fn load_pipelines_via_store(
-    provider: &dyn Provider,
-    store: &AppLocalStore,
-    id: &PullRequestId,
-) -> Result<PipelinesSnapshot, ProviderError> {
-    if let Some(snapshot) = store
-        .get_pipelines(id)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?
-    {
-        return Ok(snapshot);
-    }
-
-    let snapshot = provider.fetch_pipelines(id).await?;
-    store
-        .put_pipelines_locked(id, &snapshot)
-        .await
-        .map_err(|e| ProviderError::other(e.to_string()))?;
-    Ok(snapshot)
-}
-
-pub async fn refresh_pipelines(
+/// Fetches pipelines from the Provider, updates LocalStore, and returns them.
+async fn refresh_pipelines(
     provider: &dyn Provider,
     store: &AppLocalStore,
     id: &PullRequestId,
 ) -> Result<PipelinesSnapshot, ProviderError> {
     let snapshot = provider.fetch_pipelines(id).await?;
     store
-        .put_pipelines_locked(id, &snapshot)
+        .put_pipelines(id, &snapshot)
         .await
         .map_err(|e| ProviderError::other(e.to_string()))?;
     Ok(snapshot)
@@ -431,6 +350,13 @@ mod tests {
             items: &[PullRequestListItem],
         ) -> Result<(), LocalStoreError> {
             *self.pull_requests.lock().expect("lock") = items.to_vec();
+            Ok(())
+        }
+
+        async fn put_pull_request_list_item(
+            &self,
+            _item: &PullRequestListItem,
+        ) -> Result<(), LocalStoreError> {
             Ok(())
         }
 
@@ -564,6 +490,21 @@ mod tests {
             _id: &PullRequestId,
         ) -> Result<Option<PipelinesSnapshot>, LocalStoreError> {
             Ok(None)
+        }
+
+        async fn put_viewed_files(
+            &self,
+            _id: &PullRequestId,
+            _files: &reviewdesk_core::ViewedFiles,
+        ) -> Result<(), LocalStoreError> {
+            Ok(())
+        }
+
+        async fn get_viewed_files(
+            &self,
+            _id: &PullRequestId,
+        ) -> Result<reviewdesk_core::ViewedFiles, LocalStoreError> {
+            Ok(Default::default())
         }
     }
 
@@ -715,6 +656,7 @@ mod tests {
 
     fn sample_item(id: &str) -> PullRequestListItem {
         PullRequestListItem {
+            facts: Default::default(),
             id: PullRequestId::new(id).expect("id"),
             title: "Title".to_string(),
             web_url: "https://example.com".to_string(),
@@ -899,6 +841,10 @@ mod tests {
                 kind: PipelineKind::WorkflowRun,
                 created_at: Utc::now(),
                 jobs: vec![Job {
+                    web_url: None,
+                    started_at: None,
+                    completed_at: None,
+                    summary: None,
                     id: "j1".into(),
                     name: "test".into(),
                     state: JobState::Success,
@@ -915,42 +861,6 @@ mod tests {
         let path = dir.path().join("reviewdesk.db");
         let inner = Arc::new(TursoLocalStore::open(&path).await.expect("open"));
         AppLocalStore::new(inner)
-    }
-
-    #[tokio::test]
-    async fn load_pipelines_paints_localstore_first_then_refreshes() {
-        let store = temp_store().await;
-        let id = PullRequestId::new("acme/widgets#1").expect("id");
-        let cached = sample_pipelines(CheckRollupState::Pending);
-        store
-            .put_pipelines_locked(&id, &cached)
-            .await
-            .expect("seed cache");
-
-        let provider = StubProvider {
-            pull_requests: vec![],
-            notifications: NotificationPage {
-                threads: Vec::new(),
-                poll_interval: None,
-                last_modified: None,
-                not_modified: false,
-            },
-            read_calls: StdMutex::new(Vec::new()),
-            done_calls: StdMutex::new(Vec::new()),
-            pipelines: Some(sample_pipelines(CheckRollupState::Success)),
-            rerun_calls: Arc::new(AtomicUsize::new(0)),
-            rerun_allowed: true,
-        };
-
-        let loaded = load_pipelines_via_store(&provider, &store, &id)
-            .await
-            .expect("load");
-        assert_eq!(loaded.rollup.state, CheckRollupState::Pending);
-
-        let refreshed = refresh_pipelines(&provider, &store, &id)
-            .await
-            .expect("refresh");
-        assert_eq!(refreshed.rollup.state, CheckRollupState::Success);
     }
 
     #[tokio::test]
@@ -990,10 +900,7 @@ mod tests {
         let store = temp_store().await;
         let id = PullRequestId::new("acme/widgets#3").expect("id");
         let cached = sample_pipelines(CheckRollupState::Failure);
-        store
-            .put_pipelines_locked(&id, &cached)
-            .await
-            .expect("seed");
+        store.put_pipelines(&id, &cached).await.expect("seed");
 
         let provider = StubProvider {
             pull_requests: vec![],

@@ -168,6 +168,28 @@ alter table pull_request_details add column state text not null default 'open';
 alter table pull_request_details add column auto_merge_enabled integer not null default 0 check (auto_merge_enabled in (0, 1));
 ",
     ),
+    (
+        11,
+        "
+alter table reviewdesk_pull_request_list_items add column checks text not null default 'absent';
+alter table reviewdesk_pull_request_list_items add column additions integer not null default 0;
+alter table reviewdesk_pull_request_list_items add column deletions integer not null default 0;
+alter table reviewdesk_pull_request_list_items add column drafts integer not null default 0;
+alter table reviewdesk_pull_request_list_items add column conflicts integer not null default 0;
+alter table reviewdesk_pull_request_list_items add column awaits_viewer integer not null default 0;
+alter table pull_request_details add column auto_merge_method text not null default '';
+alter table pull_request_details add column created_at text;
+",
+    ),
+    (
+        12,
+        "
+create table pull_request_viewed_files (
+    pull_request_id text primary key not null,
+    files_json text not null
+);
+",
+    ),
 ];
 
 pub async fn prefer_wal(conn: &Connection) -> Result<(), LocalStoreError> {

@@ -22,7 +22,7 @@ pub use codeowners::{codeowners_breakdown, parse_codeowners};
 pub use credentials::Credentials;
 pub use error::ProviderError;
 pub use id::PullRequestId;
-pub use local_store::{LocalStore, LocalStoreError};
+pub use local_store::{LocalStore, LocalStoreError, ViewedFiles};
 pub use metadata::{
     Assignee, CodeownersRule, MergeMethod, MergeableState, MetadataWriteCapabilities,
     PullRequestState, ReviewDecision,
@@ -37,16 +37,17 @@ pub use pipelines::{
     RerunAction, RerunTarget, aggregate_pipeline_state, compute_check_rollup,
 };
 pub use provider::Provider;
-pub use pull_request::{PullRequestDetail, Reviewer, empty_metadata_fields};
+pub use pull_request::{PullRequestDetail, Reviewer, ReviewerStatus, empty_metadata_fields};
 pub use pull_request_list::{
-    DraftFilter, PullRequestLabel, PullRequestListFilter, PullRequestListItem,
+    DraftFilter, PullRequestFacts, PullRequestLabel, PullRequestListFilter, PullRequestListItem,
     PullRequestListOptions, PullRequestListQuery, PullRequestListSort, PullRequestListSortField,
     ReviewState, SortDirection,
 };
 pub use review_threads::{
-    DiffAnchor, DiffLineSide, PendingDiffReviewComment, PendingReview, PullRequestThreads,
-    ReviewComment, ReviewCommentId, ReviewSubmitEvent, Thread, ThreadId, ThreadStatus,
-    TimelineConversationComment, suggestion_from_body,
+    CommentKind, DiffAnchor, DiffLineSide, PendingDiffReviewComment, PendingReview,
+    PullRequestThreads, ReviewComment, ReviewCommentId, ReviewSubmitEvent, ReviewVerdict,
+    Suggestion, Thread, ThreadId, ThreadStatus, TimelineConversationComment, find_suggestion,
+    suggestion_from_body,
 };
 pub use view_list::{
     PullRequestListRow, PullRequestsEmptyKind, build_pull_request_list_rows, distinct_repo_labels,

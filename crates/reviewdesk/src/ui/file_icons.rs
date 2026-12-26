@@ -60,9 +60,9 @@ pub fn dir_icons(expanded: bool) -> (Icon, Icon) {
     (chevron.xsmall(), folder.xsmall())
 }
 
-/// Folder / chevron tint (cool blue-gray, readable on dark chrome).
-pub fn dir_icon_color() -> Hsla {
-    rgb(0x82_aa_ff).into()
+/// Folder tint, a cool blue-gray.
+pub fn dir_icon_color(on_dark: bool) -> Hsla {
+    readable(rgb(0x82_aa_ff).into(), on_dark)
 }
 
 /// File icon by basename / extension (Zed default associations, vendored subset).
@@ -73,8 +73,21 @@ pub fn file_icon(file_name: &str) -> Icon {
 }
 
 /// Brand tint for [`file_icon`], so `.rs` / `.toml` / etc. are distinguishable.
-pub fn file_icon_color(file_name: &str) -> Hsla {
-    kind_color(icon_kind(file_name))
+pub fn file_icon_color(file_name: &str, on_dark: bool) -> Hsla {
+    readable(kind_color(icon_kind(file_name)), on_dark)
+}
+
+/// The colors are for dark themes. On a light one the bright ones fade away.
+fn readable(color: Hsla, on_dark: bool) -> Hsla {
+    const DARK_ENOUGH: f32 = 0.38;
+    Hsla {
+        l: if on_dark {
+            color.l
+        } else {
+            color.l.min(DARK_ENOUGH)
+        },
+        ..color
+    }
 }
 
 fn icon_kind(file_name: &str) -> IconKind {
@@ -194,7 +207,7 @@ fn kind_color(kind: IconKind) -> Hsla {
         IconKind::Swift => 0xf0_51_38,
         IconKind::Settings => 0x6d_80_86,
         IconKind::Docker => 0x24_96_ed,
-        IconKind::Git => 0xf0_50_32,
+        IconKind::Git => 0x00f0_5032,
         IconKind::Default => 0x6d_80_86,
     };
     rgb(hex).into()
@@ -216,8 +229,11 @@ mod tests {
 
     #[test]
     fn brand_colors_differ_for_common_types() {
-        assert_ne!(file_icon_color("a.rs"), file_icon_color("a.toml"));
-        assert_ne!(file_icon_color("a.rs"), file_icon_color("a.md"));
-        assert_ne!(file_icon_color("a.rs"), dir_icon_color());
+        assert_ne!(
+            file_icon_color("a.rs", true),
+            file_icon_color("a.toml", true)
+        );
+        assert_ne!(file_icon_color("a.rs", true), file_icon_color("a.md", true));
+        assert_ne!(file_icon_color("a.rs", true), dir_icon_color(true));
     }
 }

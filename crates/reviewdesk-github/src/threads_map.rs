@@ -1,9 +1,11 @@
+use chrono::{DateTime, Utc};
 use reviewdesk_core::{
-    DiffAnchor, DiffLineSide, PendingReview, ProviderError, PullRequestId, PullRequestThreads,
-    ReviewComment, ReviewCommentId, ReviewSubmitEvent, Thread, ThreadId, ThreadStatus,
-    suggestion_from_body,
+    CommentKind, DiffAnchor, DiffLineSide, PendingDiffReviewComment, PendingReview, PullRequestId,
+    PullRequestThreads, ReviewComment, ReviewCommentId, ReviewSubmitEvent, ReviewVerdict, Thread,
+    ThreadId, ThreadStatus, suggestion_from_body,
 };
 use serde::Deserialize;
+use serde_json::{Value, json};
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +25,27 @@ pub struct ReviewThreadsPullRequest {
     pub head_ref_oid: Option<String>,
     pub review_threads: ReviewThreadConnection,
     pub reviews: ReviewConnection,
+    #[serde(default)]
+    pub submitted_reviews: TimelineConnection,
+    #[serde(default)]
+    pub comments: TimelineConnection,
+}
+
+/// Submitted reviews and pull request comments, which have no diff anchor.
+#[derive(Debug, Default, Deserialize)]
+pub struct TimelineConnection {
+    pub nodes: Vec<Option<TimelineNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineNode {
+    pub id: String,
+    pub body: String,
+    pub state: Option<String>,
+    #[serde(alias = "submittedAt")]
+    pub created_at: Option<DateTime<Utc>>,
+    pub author: Option<CommentAuthor>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,6 +104,7 @@ pub struct ReviewCommentNode {
     pub database_id: Option<u64>,
     pub body: String,
     pub state: Option<String>,
+    pub created_at: Option<DateTime<Utc>>,
     pub author: Option<CommentAuthor>,
 }
 
@@ -113,8 +137,18 @@ pub fn map_pull_request_threads(
         .nodes
         .iter()
         .filter_map(|node| node.as_ref())
-        .map(map_review_thread)
-        .collect();
+        .map(map_review_thread);
+    let timeline = |nodes: &[Option<TimelineNode>], kind| {
+        let nodes = nodes.iter().flatten();
+        let threads = nodes.filter_map(|node| map_timeline_node(node, kind));
+        threads.collect::<Vec<_>>()
+    };
+    let reviews = timeline(&pull_request.submitted_reviews.nodes, CommentKind::Review);
+    let comments = timeline(&pull_request.comments.nodes, CommentKind::Timeline);
+
+    let mut threads: Vec<Thread> = threads.chain(reviews).chain(comments).collect();
+    // Oldest first, like the page on GitHub. The sort is stable.
+    threads.sort_by_key(|thread| thread.comments.first().and_then(|c| c.created_at));
 
     PullRequestThreads {
         threads,
@@ -122,11 +156,45 @@ pub fn map_pull_request_threads(
     }
 }
 
+fn map_timeline_node(node: &TimelineNode, kind: CommentKind) -> Option<Thread> {
+    let verdict = match node.state.as_deref() {
+        Some("APPROVED") => Some(ReviewVerdict::Approved),
+        Some("CHANGES_REQUESTED") => Some(ReviewVerdict::ChangesRequested),
+        _ => None,
+    };
+    let body = node.body.trim();
+    if verdict.is_none() && body.is_empty() {
+        // A review that only carries diff comments has nothing to add here.
+        return None;
+    }
+    Some(Thread {
+        verdict,
+        id: ThreadId::new(node.id.clone()),
+        anchor: None,
+        status: ThreadStatus::Open,
+        comments: vec![ReviewComment {
+            id: ReviewCommentId::new(node.id.clone()),
+            author_login: login_or_ghost(node.author.as_ref()),
+            body: body.to_string(),
+            is_pending: false,
+            suggestion: None,
+            created_at: node.created_at,
+            kind: Some(kind),
+        }],
+    })
+}
+
+fn login_or_ghost(author: Option<&CommentAuthor>) -> String {
+    author
+        .and_then(|author| author.login.clone())
+        .unwrap_or_else(|| "ghost".into())
+}
+
 fn map_review_thread(node: &ReviewThreadNode) -> Thread {
-    let status = if node.is_outdated {
-        ThreadStatus::Outdated
-    } else if node.is_resolved {
+    let status = if node.is_resolved {
         ThreadStatus::Resolved
+    } else if node.is_outdated {
+        ThreadStatus::Outdated
     } else {
         ThreadStatus::Open
     };
@@ -142,6 +210,7 @@ fn map_review_thread(node: &ReviewThreadNode) -> Thread {
         .collect();
 
     Thread {
+        verdict: None,
         id: ThreadId::new(node.id.clone()),
         anchor,
         status,
@@ -171,11 +240,7 @@ fn map_thread_anchor(node: &ReviewThreadNode) -> Option<DiffAnchor> {
 
 fn map_review_comment(node: &ReviewCommentNode) -> ReviewComment {
     let is_pending = node.state.as_deref() == Some("PENDING");
-    let author_login = node
-        .author
-        .as_ref()
-        .and_then(|a| a.login.clone())
-        .unwrap_or_else(|| "ghost".into());
+    let author_login = login_or_ghost(node.author.as_ref());
     let suggestion = suggestion_from_body(&node.body);
     let id = node
         .database_id
@@ -187,6 +252,8 @@ fn map_review_comment(node: &ReviewCommentNode) -> ReviewComment {
         body: node.body.clone(),
         is_pending,
         suggestion,
+        created_at: node.created_at,
+        kind: Some(CommentKind::Diff),
     }
 }
 
@@ -205,64 +272,115 @@ pub fn review_submit_event_to_rest(event: ReviewSubmitEvent) -> &'static str {
     }
 }
 
-pub fn diff_side_to_rest(side: DiffLineSide) -> &'static str {
+fn diff_side_to_graphql(side: DiffLineSide) -> &'static str {
     match side {
         DiffLineSide::Left => "LEFT",
         DiffLineSide::Right => "RIGHT",
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct RestReviewList {
-    #[serde(default)]
-    id: u64,
-    state: String,
-    user: Option<RestUser>,
+/// `AddPullRequestReviewThreadInput` for a new diff comment.
+pub fn review_thread_input(review_id: &str, comment: &PendingDiffReviewComment) -> Value {
+    let anchor = &comment.anchor;
+    let side = diff_side_to_graphql(anchor.side);
+    let mut input = json!({
+        "pullRequestReviewId": review_id,
+        "body": comment.body,
+        "path": anchor.path,
+        "line": anchor.end_line,
+        "side": side,
+    });
+    if anchor.start_line != anchor.end_line {
+        input["startLine"] = json!(anchor.start_line);
+        input["startSide"] = json!(side);
+    }
+    input
 }
 
 #[derive(Debug, Deserialize)]
-struct RestUser {
-    login: String,
+pub struct PendingReviewData {
+    repository: Option<PendingReviewRepository>,
 }
 
 #[derive(Debug, Deserialize)]
-struct RestReviewCreate {
-    id: u64,
+#[serde(rename_all = "camelCase")]
+struct PendingReviewRepository {
+    pull_request: Option<PendingReviewPullRequest>,
 }
 
 #[derive(Debug, Deserialize)]
-struct RestReviewComment {
-    id: u64,
+struct PendingReviewPullRequest {
+    id: String,
+    reviews: PendingReviewRefs,
 }
 
-pub fn find_viewer_pending_review_id(
-    body: &str,
-    viewer_login: &str,
-) -> Result<Option<u64>, ProviderError> {
-    let reviews: Vec<RestReviewList> = serde_json::from_str(body)
-        .map_err(|e| ProviderError::other(format!("reviews list decode: {e}")))?;
-    Ok(reviews.into_iter().find_map(|review| {
-        if review.state != "PENDING" {
-            return None;
-        }
-        let login = review.user.as_ref()?.login.as_str();
-        if login != viewer_login {
-            return None;
-        }
-        Some(review.id)
-    }))
+#[derive(Debug, Deserialize)]
+struct PendingReviewRefs {
+    nodes: Vec<Option<PendingReviewRef>>,
 }
 
-pub fn parse_review_create_id(body: &str) -> Result<u64, ProviderError> {
-    let created: RestReviewCreate = serde_json::from_str(body)
-        .map_err(|e| ProviderError::other(format!("review create decode: {e}")))?;
-    Ok(created.id)
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingReviewRef {
+    pub id: String,
+    pub database_id: Option<u64>,
+    comments: DraftRefs,
 }
 
-pub fn parse_review_comment_id(body: &str) -> Result<u64, ProviderError> {
-    let created: RestReviewComment = serde_json::from_str(body)
-        .map_err(|e| ProviderError::other(format!("review comment decode: {e}")))?;
-    Ok(created.id)
+#[derive(Debug, Deserialize)]
+struct DraftRefs {
+    nodes: Vec<Option<DraftRef>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DraftRef {
+    id: String,
+    database_id: Option<u64>,
+}
+
+impl PendingReviewData {
+    /// Pull request node id, and the viewer's Pending review if there is one.
+    pub fn into_review(self) -> Option<(String, Option<PendingReviewRef>)> {
+        let pull_request = self.repository?.pull_request?;
+        let review = pull_request.reviews.nodes.into_iter().flatten().next();
+        Some((pull_request.id, review))
+    }
+}
+
+impl PendingReviewRef {
+    /// Node id of the draft shown as `comment_id`, see [`map_review_comment`].
+    pub fn comment_node_id(&self, comment_id: &str) -> Option<String> {
+        self.comments
+            .nodes
+            .iter()
+            .flatten()
+            .find(|draft| {
+                draft.id == comment_id
+                    || draft
+                        .database_id
+                        .is_some_and(|id| id.to_string() == comment_id)
+            })
+            .map(|draft| draft.id.clone())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddPendingReviewData {
+    add_pull_request_review: Option<AddPendingReviewPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddPendingReviewPayload {
+    pull_request_review: Option<PendingReviewNode>,
+}
+
+impl AddPendingReviewData {
+    pub fn review_id(self) -> Option<String> {
+        Some(self.add_pull_request_review?.pull_request_review?.id)
+    }
 }
 
 #[cfg(test)]
@@ -295,15 +413,75 @@ mod tests {
     }
 
     #[test]
-    fn find_viewer_pending_review_id_matches_login() {
-        let body = r#"[
-          {"id": 1, "state": "APPROVED", "user": {"login": "alice"}},
-          {"id": 991, "state": "PENDING", "user": {"login": "alice"}}
-        ]"#;
-        assert_eq!(
-            find_viewer_pending_review_id(body, "alice").unwrap(),
-            Some(991)
-        );
-        assert_eq!(find_viewer_pending_review_id(body, "bob").unwrap(), None);
+    fn timeline_comments_and_review_summaries_become_unanchored_threads() {
+        let page = json!({ "repository": { "pullRequest": {
+            "headRefOid": "abc",
+            "reviews": { "nodes": [] },
+            "reviewThreads": {
+                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                "nodes": []
+            },
+            "submittedReviews": { "nodes": [
+                { "id": "R2", "databaseId": 2, "body": "", "state": "APPROVED",
+                  "submittedAt": "2026-01-03T00:00:00Z", "author": { "login": "bob" } },
+                { "id": "R1", "databaseId": 1, "body": "", "state": "COMMENTED",
+                  "submittedAt": "2026-01-01T00:00:00Z", "author": { "login": "bob" } }
+            ] },
+            "comments": { "nodes": [
+                { "id": "C1", "databaseId": 3, "body": "Hello",
+                  "createdAt": "2026-01-02T00:00:00Z", "author": null }
+            ] }
+        } } });
+        let data: ReviewThreadsData = serde_json::from_value(page).expect("decode");
+        let pull_request = data.repository.unwrap().pull_request.unwrap();
+        let threads = map_pull_request_threads(&pr_id(), &pull_request).threads;
+
+        let shown: Vec<_> = threads
+            .iter()
+            .map(|thread| {
+                assert!(thread.anchor.is_none());
+                let comment = &thread.comments[0];
+                (comment.author_login.as_str(), comment.body.as_str())
+            })
+            .collect();
+        assert_eq!(shown, [("ghost", "Hello"), ("bob", "")]);
+    }
+
+    #[test]
+    fn review_thread_input_sends_a_start_only_for_ranges() {
+        let comment = |start_line| PendingDiffReviewComment {
+            reply_to_thread: None,
+            anchor: DiffAnchor {
+                path: "a.rs".into(),
+                side: DiffLineSide::Left,
+                start_line,
+                end_line: 9,
+            },
+            body: "b".into(),
+        };
+        let single = review_thread_input("PRR_1", &comment(9));
+        assert_eq!(single["pullRequestReviewId"], "PRR_1");
+        assert_eq!(single["line"], 9);
+        assert_eq!(single["side"], "LEFT");
+        assert!(single.get("startLine").is_none());
+        let range = review_thread_input("PRR_1", &comment(4));
+        assert_eq!(range["startLine"], 4);
+        assert_eq!(range["startSide"], "LEFT");
+    }
+
+    #[test]
+    fn draft_node_id_resolves_from_the_shown_comment_id() {
+        let data: PendingReviewData = serde_json::from_value(json!({ "repository": {
+            "pullRequest": { "id": "PR_1", "reviews": { "nodes": [{
+                "id": "PRR_1", "databaseId": 991,
+                "comments": { "nodes": [{ "id": "PRRC_2", "databaseId": 1002 }] }
+            }] } }
+        } }))
+        .expect("decode");
+        let (pull_request_id, review) = data.into_review().expect("pull request");
+        let review = review.expect("pending review");
+        assert_eq!(pull_request_id, "PR_1");
+        assert_eq!(review.comment_node_id("1002").as_deref(), Some("PRRC_2"));
+        assert_eq!(review.comment_node_id("7"), None);
     }
 }

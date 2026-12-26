@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use reviewdesk_core::{
     LocalStore, LocalStoreError, NotificationQuery, NotificationThread, NotificationThreadId,
     Patch, PipelinesSnapshot, PullRequestDetail, PullRequestId, PullRequestListItem,
-    PullRequestListQuery, PullRequestThreads, View, ViewId,
+    PullRequestListQuery, PullRequestThreads, View, ViewId, ViewedFiles,
 };
 use turso::{Builder, Connection, Database};
 
@@ -54,6 +54,13 @@ impl LocalStore for TursoLocalStore {
         items: &[PullRequestListItem],
     ) -> Result<(), LocalStoreError> {
         crate::pull_request_list::sync_pull_requests(&self.conn, items).await
+    }
+
+    async fn put_pull_request_list_item(
+        &self,
+        item: &PullRequestListItem,
+    ) -> Result<(), LocalStoreError> {
+        crate::pull_request_list::upsert_item(&self.conn, item).await
     }
 
     async fn query_pull_requests(
@@ -170,5 +177,17 @@ impl LocalStore for TursoLocalStore {
         id: &PullRequestId,
     ) -> Result<Option<PipelinesSnapshot>, LocalStoreError> {
         crate::pipelines::get_pipelines(&self.conn, id).await
+    }
+
+    async fn put_viewed_files(
+        &self,
+        id: &PullRequestId,
+        files: &ViewedFiles,
+    ) -> Result<(), LocalStoreError> {
+        crate::viewed::put_viewed_files(&self.conn, id, files).await
+    }
+
+    async fn get_viewed_files(&self, id: &PullRequestId) -> Result<ViewedFiles, LocalStoreError> {
+        crate::viewed::get_viewed_files(&self.conn, id).await
     }
 }

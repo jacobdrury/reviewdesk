@@ -1,8 +1,8 @@
 use chrono::{DateTime, Utc};
 use reviewdesk_core::{
-    Assignee, MergeMethod, MergeableState, MetadataWriteCapabilities, ProviderError,
-    PullRequestDetail, PullRequestLabel, PullRequestListItem, PullRequestState, ReviewDecision,
-    ReviewState, Reviewer,
+    Assignee, CheckRollupState, MergeMethod, MergeableState, MetadataWriteCapabilities,
+    ProviderError, PullRequestDetail, PullRequestFacts, PullRequestLabel, PullRequestListItem,
+    PullRequestState, ReviewDecision, ReviewState, Reviewer, ReviewerStatus,
 };
 use serde::Deserialize;
 
@@ -47,6 +47,7 @@ pub struct PullRequestNode {
     pub title: String,
     pub url: String,
     pub updated_at: DateTime<Utc>,
+    pub created_at: Option<DateTime<Utc>>,
     pub is_draft: bool,
     pub author: Option<Actor>,
     pub repository: Repository,
@@ -57,17 +58,45 @@ pub struct PullRequestNode {
     pub body: Option<String>,
     pub review_requests: Option<ReviewRequestConnection>,
     pub head_ref_name: Option<String>,
+    pub latest_reviews: Option<LatestReviewConnection>,
     pub base_ref_name: Option<String>,
     pub mergeable: Option<String>,
     pub assignees: Option<AssigneeConnection>,
     pub state: Option<String>,
     pub auto_merge_request: Option<AutoMergeRequest>,
+    pub additions: Option<u32>,
+    pub deletions: Option<u32>,
+    pub status_check_rollup: Option<RollupNode>,
+    pub pending_reviews: Option<PendingReviewConnection>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RollupNode {
+    pub state: String,
+}
+
+/// GitHub shows a pending review only to its author, so these are the viewer's.
+#[derive(Debug, Deserialize)]
+pub struct PendingReviewConnection {
+    pub nodes: Vec<Option<PendingReviewNode>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PendingReviewNode {
+    pub comments: TotalCount,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotalCount {
+    pub total_count: u32,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoMergeRequest {
     pub enabled_at: Option<DateTime<Utc>>,
+    pub merge_method: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -110,6 +139,17 @@ pub struct LabelNode {
 #[derive(Debug, Deserialize)]
 pub struct LatestReview {
     pub state: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LatestReviewConnection {
+    pub nodes: Vec<Option<ReviewerReview>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReviewerReview {
+    pub state: String,
+    pub author: Option<Actor>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,6 +199,33 @@ pub struct RepositoryPull {
     pub pull_request: Option<PullRequestNode>,
 }
 
+fn map_facts(node: &PullRequestNode) -> PullRequestFacts {
+    let checks = node.status_check_rollup.as_ref();
+    let checks = match checks.map(|rollup| rollup.state.as_str()) {
+        Some("SUCCESS") => CheckRollupState::Success,
+        Some("FAILURE") => CheckRollupState::Failure,
+        Some("ERROR") => CheckRollupState::Error,
+        Some(_) => CheckRollupState::Pending,
+        None => CheckRollupState::Absent,
+    };
+    let pending = node
+        .pending_reviews
+        .iter()
+        .flat_map(|reviews| &reviews.nodes);
+    PullRequestFacts {
+        checks,
+        additions: node.additions.unwrap_or_default(),
+        deletions: node.deletions.unwrap_or_default(),
+        drafts: pending
+            .flatten()
+            .map(|review| review.comments.total_count)
+            .sum(),
+        conflicts: node.mergeable.as_deref() == Some("CONFLICTING"),
+        // Only the search that found it knows.
+        awaits_viewer: false,
+    }
+}
+
 pub fn map_pull_request_list_item(
     node: &PullRequestNode,
 ) -> Result<PullRequestListItem, ProviderError> {
@@ -190,6 +257,7 @@ pub fn map_pull_request_list_item(
             .collect(),
         review_state: map_review_state(node),
         is_draft: node.is_draft,
+        facts: map_facts(node),
     })
 }
 
@@ -198,24 +266,7 @@ pub fn map_pull_request_detail(
     allow_auto_merge: bool,
 ) -> Result<PullRequestDetail, ProviderError> {
     let item = map_pull_request_list_item(node)?;
-    let reviewers = node
-        .review_requests
-        .as_ref()
-        .map(|c| {
-            c.nodes
-                .iter()
-                .filter_map(|n| {
-                    let reviewer = n.requested_reviewer.as_ref()?;
-                    let login = reviewer.login.clone()?;
-                    Some(Reviewer {
-                        login,
-                        avatar_url: reviewer.avatar_url.clone(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
+    let reviewers = map_reviewers(node);
     let assignees = node
         .assignees
         .as_ref()
@@ -242,6 +293,7 @@ pub fn map_pull_request_detail(
         is_draft: item.is_draft,
         labels: item.labels,
         web_url: item.web_url,
+        created_at: node.created_at,
         reviewers,
         assignees,
         head_ref: node.head_ref_name.clone().unwrap_or_default(),
@@ -249,10 +301,51 @@ pub fn map_pull_request_detail(
         review_decision: map_review_decision(node),
         mergeable: map_mergeable(node),
         state: map_pull_request_state(node),
-        auto_merge_enabled: map_auto_merge_enabled(node),
+        auto_merge: map_auto_merge(node),
         codeowners_rules: Vec::new(),
         write_capabilities: github_write_capabilities(allow_auto_merge),
     })
+}
+
+/// People asked to review, then everyone who already did. GitHub drops a
+/// reviewer from the requests once they answer.
+fn map_reviewers(node: &PullRequestNode) -> Vec<Reviewer> {
+    let requested = node.review_requests.iter().flat_map(|c| &c.nodes);
+    let mut reviewers: Vec<Reviewer> = requested
+        .filter_map(|request| {
+            let reviewer = request.requested_reviewer.as_ref()?;
+            Some(Reviewer {
+                login: reviewer.login.clone()?,
+                avatar_url: reviewer.avatar_url.clone(),
+                status: ReviewerStatus::Waiting,
+            })
+        })
+        .collect();
+    let author = node.author.as_ref().map(|author| author.login.as_str());
+    for review in node.latest_reviews.iter().flat_map(|c| &c.nodes).flatten() {
+        let Some(reviewer) = &review.author else {
+            continue;
+        };
+        let status = match review.state.as_str() {
+            "APPROVED" => ReviewerStatus::Approved,
+            "CHANGES_REQUESTED" => ReviewerStatus::ChangesRequested,
+            "COMMENTED" => ReviewerStatus::Commented,
+            "DISMISSED" => ReviewerStatus::Dismissed,
+            _ => continue,
+        };
+        // Authors who reply to threads show up as having commented.
+        if Some(reviewer.login.as_str()) == author
+            || reviewers.iter().any(|known| known.login == reviewer.login)
+        {
+            continue;
+        }
+        reviewers.push(Reviewer {
+            login: reviewer.login.clone(),
+            avatar_url: reviewer.avatar_url.clone(),
+            status,
+        });
+    }
+    reviewers
 }
 
 fn map_review_decision(node: &PullRequestNode) -> ReviewDecision {
@@ -293,11 +386,14 @@ fn map_pull_request_state(node: &PullRequestNode) -> PullRequestState {
     }
 }
 
-fn map_auto_merge_enabled(node: &PullRequestNode) -> bool {
-    node.auto_merge_request
-        .as_ref()
-        .and_then(|request| request.enabled_at)
-        .is_some()
+fn map_auto_merge(node: &PullRequestNode) -> Option<MergeMethod> {
+    let request = node.auto_merge_request.as_ref()?;
+    request.enabled_at?;
+    Some(match request.merge_method.as_deref() {
+        Some("SQUASH") => MergeMethod::Squash,
+        Some("REBASE") => MergeMethod::Rebase,
+        _ => MergeMethod::Merge,
+    })
 }
 
 pub fn merge_method_to_rest(method: MergeMethod) -> &'static str {
@@ -356,7 +452,11 @@ mod tests {
                 "name": "widgets"
               },
               "labels": { "nodes": [{ "name": "ready", "color": "0e8a16" }] },
-              "reviewDecision": "REVIEW_REQUIRED",
+              "additions": 12,
+            "deletions": 3,
+            "statusCheckRollup": { "state": "FAILURE" },
+            "pendingReviews": { "nodes": [{ "comments": { "totalCount": 2 } }] },
+            "reviewDecision": "REVIEW_REQUIRED",
               "viewerLatestReview": null
             }
           ]
@@ -392,6 +492,13 @@ mod tests {
                   }
                 }
               ]
+            },
+            "latestReviews": {
+              "nodes": [
+                { "state": "APPROVED", "author": { "login": "carol", "avatarUrl": null } },
+                { "state": "COMMENTED", "author": { "login": "alice", "avatarUrl": null } },
+                { "state": "CHANGES_REQUESTED", "author": { "login": "bob", "avatarUrl": null } }
+              ]
             }
           }
         }
@@ -413,6 +520,17 @@ mod tests {
         assert_eq!(item.labels[0].name, "ready");
         assert!(!item.is_draft);
         assert_eq!(item.review_state, ReviewState::Pending);
+        assert_eq!(
+            item.facts,
+            PullRequestFacts {
+                checks: CheckRollupState::Failure,
+                additions: 12,
+                deletions: 3,
+                drafts: 2,
+                conflicts: false,
+                awaits_viewer: false,
+            }
+        );
     }
 
     #[test]
@@ -449,7 +567,18 @@ mod tests {
             .unwrap();
         let detail = map_pull_request_detail(&node, true).unwrap();
         assert_eq!(detail.body, "Please review.");
-        assert_eq!(detail.reviewers.len(), 1);
-        assert_eq!(detail.reviewers[0].login, "bob");
+        let reviewers: Vec<_> = detail
+            .reviewers
+            .iter()
+            .map(|reviewer| (reviewer.login.as_str(), reviewer.status))
+            .collect();
+        // Bob was asked again after his review, and Alice is the author.
+        assert_eq!(
+            reviewers,
+            [
+                ("bob", ReviewerStatus::Waiting),
+                ("carol", ReviewerStatus::Approved),
+            ]
+        );
     }
 }

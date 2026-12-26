@@ -65,6 +65,21 @@ pub fn review_state_label(state: ReviewState, is_draft: bool) -> &'static str {
     }
 }
 
+/// Puts groups that need a reviewer first.
+fn status_rank(item: &PullRequestListItem) -> u8 {
+    if item.is_draft {
+        return 5;
+    }
+    match item.review_state {
+        ReviewState::Pending => 0,
+        ReviewState::Commented => 1,
+        ReviewState::ChangesRequested => 2,
+        ReviewState::Approved => 3,
+        ReviewState::Dismissed => 4,
+        ReviewState::Unknown => 6,
+    }
+}
+
 pub fn group_by_display_label(group_by: ViewGroupBy) -> &'static str {
     match group_by {
         ViewGroupBy::None => "None",
@@ -184,9 +199,14 @@ fn group_pull_requests(
         ViewGroupBy::RepoThenReviewState => build_nested_repo_status_rows(items),
         ViewGroupBy::Repo => build_flat_group_rows(items, |item| item.repo_label.clone()),
         ViewGroupBy::Author => build_flat_group_rows(items, |item| item.author_login.clone()),
-        ViewGroupBy::ReviewState => build_flat_group_rows(items, |item| {
-            review_state_label(item.review_state, item.is_draft).to_string()
-        }),
+        ViewGroupBy::ReviewState => {
+            let mut items = items.to_vec();
+            // Stable, so each group keeps the list's own order.
+            items.sort_by_key(status_rank);
+            build_flat_group_rows(&items, |item| {
+                review_state_label(item.review_state, item.is_draft).to_string()
+            })
+        }
         ViewGroupBy::Label => build_label_group_rows(items),
     }
 }
@@ -264,11 +284,12 @@ fn build_nested_repo_status_rows(items: &[PullRequestListItem]) -> Vec<PullReque
 
     let mut rows = Vec::new();
     for repo in repos {
-        let repo_items: Vec<PullRequestListItem> = items
+        let mut repo_items: Vec<PullRequestListItem> = items
             .iter()
             .filter(|item| item.repo_label == repo)
             .cloned()
             .collect();
+        repo_items.sort_by_key(status_rank);
         rows.push(PullRequestListRow::Group {
             key: format!("repo:{repo}"),
             label: repo.clone(),
@@ -319,6 +340,7 @@ mod tests {
         state: ReviewState,
     ) -> PullRequestListItem {
         PullRequestListItem {
+            facts: Default::default(),
             id: PullRequestId::new(id).unwrap(),
             title: format!("Title {id}"),
             web_url: format!("https://example.test/{id}"),

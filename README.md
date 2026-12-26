@@ -25,4 +25,28 @@ cargo test
 cargo run -p reviewdesk
 ```
 
+To try the UI with made-up data, no GitHub account, and a temporary database:
+
+```bash
+cargo run -p reviewdesk --features demo
+```
+
 Provider auth: `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`. Scopes and classic-vs-fine-grained gaps: [docs/auth-github.md](docs/auth-github.md).
+
+## Keyboard
+
+`cmd-k` or `?` opens the command palette, which lists every command for the current screen with its shortcut.
+
+| Keys | Action |
+| --- | --- |
+| `cmd-1`, `cmd-2` | Inbox, Pull requests |
+| `j`, `k`, `enter`, `escape` | Next, previous, open, back |
+| `e`, `cmd-z` | Mark an Inbox item as done, undo the last change |
+| `1` to `4` | Overview, Pipelines, Conversation, Changes |
+| `j`, `k`, `n`, `p` in Changes | Next and previous change, next and previous file |
+| `up`, `down`, with `shift` to select more | Move the line cursor in Changes |
+| `c`, `r` | Comment, on the selected lines when in Changes, start a review |
+| `cmd-b` | Show or hide the sidebar |
+| `v` in Changes | Mark the file as viewed and go to the next one |
+| `cmd-p` | Go to a changed file |
+| `cmd-r` | Refresh |

@@ -2,14 +2,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use reqwest::header::HeaderMap;
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, StatusCode, Url};
 use reviewdesk_core::{
-    Credentials, MergeMethod, NotificationListOptions, NotificationPage, NotificationThreadId,
-    Patch, PendingDiffReviewComment, PipelinesSnapshot, Provider, ProviderError, PullRequestDetail,
-    PullRequestId, PullRequestListItem, PullRequestListOptions, PullRequestThreads, RerunTarget,
-    ReviewSubmitEvent, ThreadId, ThreadStatus, TimelineConversationComment, codeowners_breakdown,
-    parse_codeowners,
+    CommentKind, Credentials, MergeMethod, NotificationListOptions, NotificationPage,
+    NotificationThreadId, Patch, PendingDiffReviewComment, PipelinesSnapshot, Provider,
+    ProviderError, PullRequestDetail, PullRequestId, PullRequestLabel, PullRequestListItem,
+    PullRequestListOptions, PullRequestThreads, RerunTarget, ReviewCommentId, ReviewSubmitEvent,
+    ThreadId, ThreadStatus, TimelineConversationComment, codeowners_breakdown, parse_codeowners,
 };
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::json;
 
 use crate::error_map::from_status;
@@ -23,10 +25,9 @@ use crate::notification::{NotificationThreadPayload, map_notification_thread};
 use crate::pipelines_map::{PipelinesData, map_pipelines};
 use crate::query::pull_request_search_queries;
 use crate::threads_map::{
-    ReviewConnection, ReviewThreadConnection, ReviewThreadNode, ReviewThreadsData,
-    ReviewThreadsPullRequest, diff_side_to_rest, find_viewer_pending_review_id,
-    map_pull_request_threads, parse_review_comment_id, parse_review_create_id,
-    review_submit_event_to_rest,
+    AddPendingReviewData, PendingReviewData, PendingReviewRef, ReviewConnection,
+    ReviewThreadConnection, ReviewThreadNode, ReviewThreadsData, ReviewThreadsPullRequest,
+    map_pull_request_threads, review_submit_event_to_rest, review_thread_input,
 };
 
 const GRAPHQL_URL: &str = "https://api.github.com/graphql";
@@ -59,6 +60,13 @@ query PullRequestSearch($q: String!) {
         labels(first: 20) { nodes { name color } }
         reviewDecision
         viewerLatestReview { state }
+        mergeable
+        additions
+        deletions
+        statusCheckRollup { state }
+        pendingReviews: reviews(states: [PENDING], first: 1) {
+          nodes { comments { totalCount } }
+        }
       }
     }
   }
@@ -78,8 +86,10 @@ query PullRequestPipelines($owner: String!, $name: String!, $number: Int!) {
               name
               status
               conclusion
+              detailsUrl
               startedAt
               completedAt
+              title
               isRequired(pullRequestNumber: $number)
               checkSuite {
                 id
@@ -96,6 +106,7 @@ query PullRequestPipelines($owner: String!, $name: String!, $number: Int!) {
               id
               context
               state
+              targetUrl
               createdAt
               isRequired(pullRequestNumber: $number)
             }
@@ -116,6 +127,7 @@ query PullRequest($owner: String!, $name: String!, $number: Int!) {
       title
       url
       updatedAt
+      createdAt
       isDraft
       body
       author { login avatarUrl }
@@ -134,11 +146,14 @@ query PullRequest($owner: String!, $name: String!, $number: Int!) {
           }
         }
       }
+      latestReviews(first: 30) {
+        nodes { state author { login avatarUrl } }
+      }
       headRefName
       baseRefName
       mergeable
       state
-      autoMergeRequest { enabledAt }
+      autoMergeRequest { enabledAt mergeMethod }
       assignees(first: 20) {
         nodes { login avatarUrl }
       }
@@ -181,6 +196,15 @@ query PullRequestReviewThreads($owner: String!, $name: String!, $number: Int!, $
       reviews(states: [PENDING], first: 5) {
         nodes { id databaseId }
       }
+      submittedReviews: reviews(
+        states: [APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED]
+        last: 100
+      ) {
+        nodes { id databaseId body state submittedAt author { login } }
+      }
+      comments(last: 100) {
+        nodes { id databaseId body createdAt author { login } }
+      }
       reviewThreads(first: 100, after: $after) {
         pageInfo { hasNextPage endCursor }
         nodes {
@@ -199,6 +223,7 @@ query PullRequestReviewThreads($owner: String!, $name: String!, $number: Int!, $
               databaseId
               body
               state
+              createdAt
               author { login }
             }
           }
@@ -206,6 +231,86 @@ query PullRequestReviewThreads($owner: String!, $name: String!, $number: Int!, $
       }
     }
   }
+}
+"#;
+
+const PENDING_REVIEW_QUERY: &str = r#"
+query PendingReview($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id
+      reviews(states: [PENDING], first: 1) {
+        nodes {
+          id
+          databaseId
+          comments(first: 100) { nodes { id databaseId } }
+        }
+      }
+    }
+  }
+}
+"#;
+
+/// Leaving `event` out creates the review in the PENDING state.
+const ADD_PENDING_REVIEW_MUTATION: &str = r#"
+mutation AddPendingReview($input: AddPullRequestReviewInput!) {
+  addPullRequestReview(input: $input) {
+    pullRequestReview { id databaseId }
+  }
+}
+"#;
+
+const ADD_REVIEW_THREAD_MUTATION: &str = r#"
+mutation AddReviewThread($input: AddPullRequestReviewThreadInput!) {
+  addPullRequestReviewThread(input: $input) { thread { id } }
+}
+"#;
+
+const ADD_REVIEW_REPLY_MUTATION: &str = r#"
+mutation AddReviewReply($input: AddPullRequestReviewThreadReplyInput!) {
+  addPullRequestReviewThreadReply(input: $input) { comment { id } }
+}
+"#;
+
+const UPDATE_REVIEW_COMMENT_MUTATION: &str = r#"
+mutation UpdateReviewComment($input: UpdatePullRequestReviewCommentInput!) {
+  updatePullRequestReviewComment(input: $input) { pullRequestReviewComment { id } }
+}
+"#;
+
+const DELETE_REVIEW_COMMENT_MUTATION: &str = r#"
+mutation DeleteReviewComment($input: DeletePullRequestReviewCommentInput!) {
+  deletePullRequestReviewComment(input: $input) { clientMutationId }
+}
+"#;
+
+const UPDATE_ISSUE_COMMENT_MUTATION: &str = r#"
+mutation UpdateIssueComment($input: UpdateIssueCommentInput!) {
+  updateIssueComment(input: $input) { issueComment { id } }
+}
+"#;
+
+const DELETE_ISSUE_COMMENT_MUTATION: &str = r#"
+mutation DeleteIssueComment($input: DeleteIssueCommentInput!) {
+  deleteIssueComment(input: $input) { clientMutationId }
+}
+"#;
+
+const UPDATE_REVIEW_MUTATION: &str = r#"
+mutation UpdateReview($input: UpdatePullRequestReviewInput!) {
+  updatePullRequestReview(input: $input) { pullRequestReview { id } }
+}
+"#;
+
+const CONVERT_TO_DRAFT_MUTATION: &str = r#"
+mutation ConvertToDraft($input: ConvertPullRequestToDraftInput!) {
+  convertPullRequestToDraft(input: $input) { pullRequest { id } }
+}
+"#;
+
+const MARK_READY_MUTATION: &str = r#"
+mutation MarkReady($input: MarkPullRequestReadyForReviewInput!) {
+  markPullRequestReadyForReview(input: $input) { pullRequest { id } }
 }
 "#;
 
@@ -325,6 +430,8 @@ impl GitHubProvider {
         let mut after: Option<String> = None;
         let mut head_ref_oid = None;
         let mut pending_nodes = Vec::new();
+        let mut submitted_reviews = None;
+        let mut timeline_comments = None;
         let mut all_thread_nodes: Vec<ReviewThreadNode> = Vec::new();
 
         loop {
@@ -350,6 +457,9 @@ impl GitHubProvider {
             if pending_nodes.is_empty() {
                 pending_nodes = pull_request.reviews.nodes;
             }
+            // Both are the same on every page of review threads.
+            submitted_reviews.get_or_insert(pull_request.submitted_reviews);
+            timeline_comments.get_or_insert(pull_request.comments);
             for thread in pull_request.review_threads.nodes.into_iter().flatten() {
                 all_thread_nodes.push(thread);
             }
@@ -371,181 +481,58 @@ impl GitHubProvider {
             reviews: ReviewConnection {
                 nodes: pending_nodes,
             },
+            submitted_reviews: submitted_reviews.unwrap_or_default(),
+            comments: timeline_comments.unwrap_or_default(),
         };
         Ok(map_pull_request_threads(id, &merged))
     }
 
-    async fn head_ref_oid(&self, id: &PullRequestId) -> Result<String, ProviderError> {
+    /// The viewer's Pending review, and the node id of the pull request.
+    async fn pending_review(
+        &self,
+        id: &PullRequestId,
+    ) -> Result<(String, Option<PendingReviewRef>), ProviderError> {
         let (owner, name, number) = parse_pull_request_id(id)?;
-        let data: ReviewThreadsData = self
+        let data: PendingReviewData = self
             .graphql(
-                PULL_REQUEST_REVIEW_THREADS_QUERY,
-                json!({
-                    "owner": owner,
-                    "name": name,
-                    "number": number as i64,
-                    "after": serde_json::Value::Null,
-                }),
+                PENDING_REVIEW_QUERY,
+                json!({ "owner": owner, "name": name, "number": number as i64 }),
             )
             .await?;
-        data.repository
-            .and_then(|repository| repository.pull_request)
-            .and_then(|pull_request| pull_request.head_ref_oid)
-            .ok_or(ProviderError::NotFound)
+        data.into_review().ok_or(ProviderError::NotFound)
     }
 
-    async fn ensure_pending_review_id(
-        &self,
-        owner: &str,
-        repo: &str,
-        number: u64,
-        viewer_login: &str,
-        head_commit: &str,
-    ) -> Result<u64, ProviderError> {
-        let list_url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{number}/reviews");
-        let response = self
-            .client
-            .get(&list_url)
-            .bearer_auth(self.credentials.token())
-            .header("Accept", REST_ACCEPT)
-            .send()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        if !status.is_success() {
-            return Err(from_status(status.as_u16(), &body));
+    async fn ensure_pending_review_id(&self, id: &PullRequestId) -> Result<String, ProviderError> {
+        let (pull_request_id, review) = self.pending_review(id).await?;
+        if let Some(review) = review {
+            return Ok(review.id);
         }
-        if let Some(id) = find_viewer_pending_review_id(&body, viewer_login)? {
-            return Ok(id);
-        }
-
-        let create_url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{number}/reviews");
-        let response = self
-            .client
-            .post(&create_url)
-            .bearer_auth(self.credentials.token())
-            .header("Accept", REST_ACCEPT)
-            .json(&json!({ "commit_id": head_commit }))
-            .send()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        if !status.is_success() {
-            return Err(from_status(status.as_u16(), &body));
-        }
-        parse_review_create_id(&body)
+        let data: AddPendingReviewData = self
+            .graphql(
+                ADD_PENDING_REVIEW_MUTATION,
+                json!({ "input": { "pullRequestId": pull_request_id } }),
+            )
+            .await?;
+        data.review_id()
+            .ok_or_else(|| ProviderError::other("GitHub did not return the new pending review"))
     }
 
-    async fn post_pending_diff_comment(
+    /// GraphQL node id of a draft on the viewer's Pending review.
+    async fn draft_node_id(
         &self,
-        owner: &str,
-        repo: &str,
-        number: u64,
-        review_id: u64,
-        head_commit: &str,
-        comment: &PendingDiffReviewComment,
-    ) -> Result<(), ProviderError> {
-        let side = diff_side_to_rest(comment.anchor.side);
-        let mut payload = json!({
-            "body": comment.body,
-            "commit_id": head_commit,
-            "path": comment.anchor.path,
-            "line": comment.anchor.end_line,
-            "side": side,
-            "pull_request_review_id": review_id,
-        });
-        if comment.anchor.start_line != comment.anchor.end_line {
-            payload["start_line"] = json!(comment.anchor.start_line);
-            payload["start_side"] = json!(side);
-        }
-
-        let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{number}/comments");
-        let response = self
-            .client
-            .post(&url)
-            .bearer_auth(self.credentials.token())
-            .header("Accept", REST_ACCEPT)
-            .json(&payload)
-            .send()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        if !status.is_success() {
-            return Err(from_status(status.as_u16(), &body));
-        }
-        let _ = parse_review_comment_id(&body)?;
-        Ok(())
+        id: &PullRequestId,
+        comment_id: &ReviewCommentId,
+    ) -> Result<String, ProviderError> {
+        let (_, review) = self.pending_review(id).await?;
+        review
+            .and_then(|review| review.comment_node_id(comment_id.as_str()))
+            .ok_or_else(|| ProviderError::other("this draft is no longer on your pending review"))
     }
 
-    async fn post_pending_reply(
-        &self,
-        owner: &str,
-        repo: &str,
-        number: u64,
-        root_comment_id: u64,
-        body: &str,
-    ) -> Result<(), ProviderError> {
-        let url = format!(
-            "{API_BASE}/repos/{owner}/{repo}/pulls/{number}/comments/{root_comment_id}/replies"
-        );
-        let response = self
-            .client
-            .post(&url)
-            .bearer_auth(self.credentials.token())
-            .header("Accept", REST_ACCEPT)
-            .json(&json!({ "body": body }))
-            .send()
+    async fn mutate(&self, query: &str, input: serde_json::Value) -> Result<(), ProviderError> {
+        self.graphql::<serde_json::Value>(query, json!({ "input": input }))
             .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        let status = response.status();
-        let body_text = response
-            .text()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        if !status.is_success() {
-            return Err(from_status(status.as_u16(), &body_text));
-        }
-        let _ = parse_review_comment_id(&body_text)?;
-        Ok(())
-    }
-
-    async fn find_pending_review_id(
-        &self,
-        owner: &str,
-        repo: &str,
-        number: u64,
-        viewer_login: &str,
-    ) -> Result<Option<u64>, ProviderError> {
-        let list_url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{number}/reviews");
-        let response = self
-            .client
-            .get(&list_url)
-            .bearer_auth(self.credentials.token())
-            .header("Accept", REST_ACCEPT)
-            .send()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        if !status.is_success() {
-            return Err(from_status(status.as_u16(), &body));
-        }
-        find_viewer_pending_review_id(&body, viewer_login)
+            .map(|_| ())
     }
 }
 
@@ -562,12 +549,13 @@ impl Provider for GitHubProvider {
     ) -> Result<Vec<PullRequestListItem>, ProviderError> {
         let mut items = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        for q in pull_request_search_queries(options) {
+        for (ix, q) in pull_request_search_queries(options).into_iter().enumerate() {
             let data: SearchData = self
                 .graphql(PULL_REQUEST_SEARCH_QUERY, json!({ "q": q }))
                 .await?;
             for node in data.search.nodes.into_iter().flatten() {
-                let item = map_pull_request_list_item(&node)?;
+                let mut item = map_pull_request_list_item(&node)?;
+                item.facts.awaits_viewer = ix == 0;
                 if seen.insert(item.id.clone()) {
                     items.push(item);
                 }
@@ -623,6 +611,34 @@ impl Provider for GitHubProvider {
         let mut detail = map_pull_request_detail(&node, allow_auto_merge)?;
         enrich_codeowners(self, &mut detail).await;
         Ok(detail)
+    }
+
+    async fn repository_labels(
+        &self,
+        id: &PullRequestId,
+    ) -> Result<Vec<PullRequestLabel>, ProviderError> {
+        fetch_every_page(self, id, "labels").await
+    }
+
+    async fn file_text(&self, id: &PullRequestId, path: &str) -> Result<String, ProviderError> {
+        let (owner, repo, number) = parse_pull_request_id(id)?;
+        fetch_raw(
+            self,
+            &owner,
+            &repo,
+            path,
+            &format!("refs/pull/{number}/head"),
+        )
+        .await
+    }
+
+    async fn repository_branches(&self, id: &PullRequestId) -> Result<Vec<String>, ProviderError> {
+        #[derive(Deserialize)]
+        struct Branch {
+            name: String,
+        }
+        let branches: Vec<Branch> = fetch_every_page(self, id, "branches").await?;
+        Ok(branches.into_iter().map(|branch| branch.name).collect())
     }
 
     async fn set_pull_request_labels(
@@ -711,13 +727,57 @@ impl Provider for GitHubProvider {
         id: &PullRequestId,
         is_draft: bool,
     ) -> Result<(), ProviderError> {
+        // The REST endpoint for a pull request ignores `draft`.
+        let (node_id, _) = self.pending_review(id).await?;
+        let mutation = if is_draft {
+            CONVERT_TO_DRAFT_MUTATION
+        } else {
+            MARK_READY_MUTATION
+        };
+        self.mutate(mutation, json!({ "pullRequestId": node_id }))
+            .await
+    }
+
+    async fn set_pull_request_body(
+        &self,
+        id: &PullRequestId,
+        before: &str,
+        after: &str,
+    ) -> Result<(), ProviderError> {
+        #[derive(Deserialize)]
+        struct Current {
+            body: Option<String>,
+        }
         let (owner, repo, number) = parse_pull_request_id(id)?;
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{number}");
         let response = self
             .client
+            .get(&url)
+            .bearer_auth(self.credentials.token())
+            .header("Accept", REST_ACCEPT)
+            .send()
+            .await
+            .map_err(|e| ProviderError::other(e.to_string()))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| ProviderError::other(e.to_string()))?;
+        if !status.is_success() {
+            return Err(from_status(status.as_u16(), &text));
+        }
+        let current: Current = serde_json::from_str(&text)
+            .map_err(|e| ProviderError::other(format!("pull request decode: {e}")))?;
+        if current.body.unwrap_or_default() != before {
+            return Err(ProviderError::other(
+                "somebody changed the description since you opened it",
+            ));
+        }
+        let response = self
+            .client
             .patch(&url)
             .bearer_auth(self.credentials.token())
-            .json(&json!({ "draft": is_draft }))
+            .json(&json!({ "body": after }))
             .send()
             .await
             .map_err(|e| ProviderError::other(e.to_string()))?;
@@ -928,39 +988,113 @@ impl Provider for GitHubProvider {
         id: &PullRequestId,
         comment: PendingDiffReviewComment,
     ) -> Result<PullRequestThreads, ProviderError> {
-        let (owner, repo, number) = parse_pull_request_id(id)?;
-        let viewer = self.current_user().await?;
-        let head_commit = self.head_ref_oid(id).await?;
-        let review_id = self
-            .ensure_pending_review_id(&owner, &repo, number, &viewer, &head_commit)
-            .await?;
-
+        let review_id = self.ensure_pending_review_id(id).await?;
+        // The REST comment endpoints publish at once. Only these mutations can
+        // attach a comment to a Pending review.
         if let Some(thread_id) = &comment.reply_to_thread {
-            let snapshot = self.load_review_threads(id).await?;
-            let root_id = snapshot
-                .threads
-                .iter()
-                .find(|thread| &thread.id == thread_id)
-                .and_then(|thread| thread.comments.first())
-                .map(|c| c.id.as_str())
-                .ok_or(ProviderError::NotFound)?;
-            let root_comment_id = root_id
-                .parse::<u64>()
-                .map_err(|_| ProviderError::other("review comment id is not numeric"))?;
-            self.post_pending_reply(&owner, &repo, number, root_comment_id, &comment.body)
-                .await?;
+            self.mutate(
+                ADD_REVIEW_REPLY_MUTATION,
+                json!({
+                    "pullRequestReviewId": review_id,
+                    "pullRequestReviewThreadId": thread_id.as_str(),
+                    "body": comment.body,
+                }),
+            )
+            .await?;
         } else {
-            self.post_pending_diff_comment(
-                &owner,
-                &repo,
-                number,
-                review_id,
-                &head_commit,
-                &comment,
+            self.mutate(
+                ADD_REVIEW_THREAD_MUTATION,
+                review_thread_input(&review_id, &comment),
             )
             .await?;
         }
+        self.load_review_threads(id).await
+    }
 
+    async fn update_pending_review_comment(
+        &self,
+        id: &PullRequestId,
+        comment_id: &ReviewCommentId,
+        body: &str,
+    ) -> Result<PullRequestThreads, ProviderError> {
+        let node_id = self.draft_node_id(id, comment_id).await?;
+        self.mutate(
+            UPDATE_REVIEW_COMMENT_MUTATION,
+            json!({ "pullRequestReviewCommentId": node_id, "body": body }),
+        )
+        .await?;
+        self.load_review_threads(id).await
+    }
+
+    async fn delete_pending_review_comment(
+        &self,
+        id: &PullRequestId,
+        comment_id: &ReviewCommentId,
+    ) -> Result<PullRequestThreads, ProviderError> {
+        let node_id = self.draft_node_id(id, comment_id).await?;
+        self.mutate(DELETE_REVIEW_COMMENT_MUTATION, json!({ "id": node_id }))
+            .await?;
+        self.load_review_threads(id).await
+    }
+
+    async fn update_posted_comment(
+        &self,
+        id: &PullRequestId,
+        comment_id: &ReviewCommentId,
+        kind: CommentKind,
+        body: &str,
+    ) -> Result<PullRequestThreads, ProviderError> {
+        let comment = comment_id.as_str();
+        match kind {
+            CommentKind::Diff => {
+                let request = self.client.patch(diff_comment_url(id, comment)?);
+                let response = request
+                    .bearer_auth(self.credentials.token())
+                    .header("Accept", REST_ACCEPT)
+                    .json(&json!({ "body": body }))
+                    .send()
+                    .await
+                    .map_err(|e| ProviderError::other(e.to_string()))?;
+                ensure_success(response).await?;
+            }
+            CommentKind::Timeline => {
+                let input = json!({ "id": comment, "body": body });
+                self.mutate(UPDATE_ISSUE_COMMENT_MUTATION, input).await?;
+            }
+            CommentKind::Review => {
+                let input = json!({ "pullRequestReviewId": comment, "body": body });
+                self.mutate(UPDATE_REVIEW_MUTATION, input).await?;
+            }
+        }
+        self.load_review_threads(id).await
+    }
+
+    async fn delete_posted_comment(
+        &self,
+        id: &PullRequestId,
+        comment_id: &ReviewCommentId,
+        kind: CommentKind,
+    ) -> Result<PullRequestThreads, ProviderError> {
+        let comment = comment_id.as_str();
+        match kind {
+            CommentKind::Diff => {
+                let request = self.client.delete(diff_comment_url(id, comment)?);
+                let response = request
+                    .bearer_auth(self.credentials.token())
+                    .header("Accept", REST_ACCEPT)
+                    .send()
+                    .await
+                    .map_err(|e| ProviderError::other(e.to_string()))?;
+                ensure_success(response).await?;
+            }
+            CommentKind::Timeline => {
+                self.mutate(DELETE_ISSUE_COMMENT_MUTATION, json!({ "id": comment }))
+                    .await?;
+            }
+            CommentKind::Review => {
+                return Err(ProviderError::other("GitHub keeps submitted reviews"));
+            }
+        }
         self.load_review_threads(id).await
     }
 
@@ -971,21 +1105,13 @@ impl Provider for GitHubProvider {
         summary_body: Option<String>,
     ) -> Result<PullRequestThreads, ProviderError> {
         let (owner, repo, number) = parse_pull_request_id(id)?;
-        let viewer = self.current_user().await?;
-        let snapshot = self.load_review_threads(id).await?;
-        let review_id = snapshot
-            .pending_review
-            .as_ref()
-            .and_then(|pending| pending.provider_review_id.as_ref())
-            .and_then(|raw| raw.parse::<u64>().ok())
-            .or(self
-                .find_pending_review_id(&owner, &repo, number, &viewer)
-                .await?);
-        let review_id =
-            review_id.ok_or_else(|| ProviderError::other("no pending review to submit"))?;
-
-        let url =
-            format!("{API_BASE}/repos/{owner}/{repo}/pulls/{number}/reviews/{review_id}/events");
+        let (_, review) = self.pending_review(id).await?;
+        let reviews = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{number}/reviews");
+        let url = match review.and_then(|review| review.database_id) {
+            Some(review_id) => format!("{reviews}/{review_id}/events"),
+            // No drafts: create the review already submitted.
+            None => reviews,
+        };
         let mut payload = json!({ "event": review_submit_event_to_rest(event) });
         if let Some(body) = summary_body {
             payload["body"] = json!(body);
@@ -999,14 +1125,7 @@ impl Provider for GitHubProvider {
             .send()
             .await
             .map_err(|e| ProviderError::other(e.to_string()))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        if !status.is_success() {
-            return Err(from_status(status.as_u16(), &body));
-        }
+        ensure_success(response).await?;
         self.load_review_threads(id).await
     }
 
@@ -1015,10 +1134,9 @@ impl Provider for GitHubProvider {
         id: &PullRequestId,
     ) -> Result<PullRequestThreads, ProviderError> {
         let (owner, repo, number) = parse_pull_request_id(id)?;
-        let viewer = self.current_user().await?;
-        let review_id = self
-            .find_pending_review_id(&owner, &repo, number, &viewer)
-            .await?
+        let (_, review) = self.pending_review(id).await?;
+        let review_id = review
+            .and_then(|review| review.database_id)
             .ok_or_else(|| ProviderError::other("no pending review to discard"))?;
 
         let url = format!("{API_BASE}/repos/{owner}/{repo}/pulls/{number}/reviews/{review_id}");
@@ -1030,14 +1148,7 @@ impl Provider for GitHubProvider {
             .send()
             .await
             .map_err(|e| ProviderError::other(e.to_string()))?;
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        if !status.is_success() {
-            return Err(from_status(status.as_u16(), &body));
-        }
+        ensure_success(response).await?;
         self.load_review_threads(id).await
     }
 
@@ -1105,6 +1216,13 @@ fn last_modified_from_headers(headers: &HeaderMap) -> Option<String> {
         .map(|value| value.to_string())
 }
 
+fn diff_comment_url(id: &PullRequestId, comment: &str) -> Result<String, ProviderError> {
+    let (owner, repo, _) = parse_pull_request_id(id)?;
+    Ok(format!(
+        "{API_BASE}/repos/{owner}/{repo}/pulls/comments/{comment}"
+    ))
+}
+
 async fn ensure_success(response: reqwest::Response) -> Result<(), ProviderError> {
     let status = response.status();
     if status.is_success() {
@@ -1140,6 +1258,46 @@ async fn enrich_codeowners(provider: &GitHubProvider, detail: &mut PullRequestDe
     };
     let rules = parse_codeowners(&source);
     detail.codeowners_rules = codeowners_breakdown(&rules, &paths);
+}
+
+/// The `list` of the repository that `id` is in, such as its labels.
+async fn fetch_every_page<T: DeserializeOwned>(
+    provider: &GitHubProvider,
+    id: &PullRequestId,
+    list: &str,
+) -> Result<Vec<T>, ProviderError> {
+    const PER_PAGE: usize = 100;
+    /// Far more than anyone picks from.
+    const MAX_PAGES: usize = 10;
+    let (owner, repo, _) = parse_pull_request_id(id)?;
+    let mut items = Vec::new();
+    for page in 1..=MAX_PAGES {
+        let url = format!("{API_BASE}/repos/{owner}/{repo}/{list}?per_page={PER_PAGE}&page={page}");
+        let response = provider
+            .client
+            .get(&url)
+            .bearer_auth(provider.credentials.token())
+            .header("Accept", REST_ACCEPT)
+            .send()
+            .await
+            .map_err(|e| ProviderError::other(e.to_string()))?;
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|e| ProviderError::other(e.to_string()))?;
+        if !status.is_success() {
+            return Err(from_status(status.as_u16(), &body));
+        }
+        let found: Vec<T> = serde_json::from_str(&body)
+            .map_err(|e| ProviderError::other(format!("{list} decode: {e}")))?;
+        let count = found.len();
+        items.extend(found);
+        if count < PER_PAGE {
+            break;
+        }
+    }
+    Ok(items)
 }
 
 async fn fetch_changed_paths(
@@ -1184,27 +1342,67 @@ async fn fetch_codeowners_source(
         return Err(ProviderError::NotFound);
     }
     for path in CODEOWNERS_PATHS {
-        let url = format!("{API_BASE}/repos/{owner}/{repo}/contents/{path}?ref={base_ref}");
-        let response = provider
-            .client
-            .get(&url)
-            .bearer_auth(provider.credentials.token())
-            .header("Accept", "application/vnd.github.raw")
-            .send()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        if response.status() == StatusCode::NOT_FOUND {
-            continue;
+        match fetch_raw(provider, owner, repo, path, base_ref).await {
+            Err(ProviderError::NotFound) => {}
+            result => return result,
         }
-        let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|e| ProviderError::other(e.to_string()))?;
-        if status.is_success() {
-            return Ok(body);
-        }
-        return Err(from_status(status.as_u16(), &body));
     }
     Err(ProviderError::NotFound)
+}
+
+/// Where GitHub has the text of the file `path` at `git_ref`.
+fn contents_url(owner: &str, repo: &str, path: &str, git_ref: &str) -> Result<Url, ProviderError> {
+    let mut url = Url::parse(API_BASE).map_err(|e| ProviderError::other(e.to_string()))?;
+    // Names of files and branches may have characters that end a path.
+    if let Ok(mut segments) = url.path_segments_mut() {
+        segments
+            .extend(["repos", owner, repo, "contents"])
+            .extend(path.split('/'));
+    }
+    url.query_pairs_mut().append_pair("ref", git_ref);
+    Ok(url)
+}
+
+async fn fetch_raw(
+    provider: &GitHubProvider,
+    owner: &str,
+    repo: &str,
+    path: &str,
+    git_ref: &str,
+) -> Result<String, ProviderError> {
+    let response = provider
+        .client
+        .get(contents_url(owner, repo, path, git_ref)?)
+        .bearer_auth(provider.credentials.token())
+        .header("Accept", "application/vnd.github.raw")
+        .send()
+        .await
+        .map_err(|e| ProviderError::other(e.to_string()))?;
+    let status = response.status();
+    if status == StatusCode::NOT_FOUND {
+        return Err(ProviderError::NotFound);
+    }
+    let body = response
+        .text()
+        .await
+        .map_err(|e| ProviderError::other(e.to_string()))?;
+    if status.is_success() {
+        return Ok(body);
+    }
+    Err(from_status(status.as_u16(), &body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_names_are_escaped_in_the_address() {
+        let url = contents_url("acme", "web", "app/[id]/a b#1?.ts", "refs/pull/7/head").unwrap();
+        assert_eq!(
+            url.path(),
+            "/repos/acme/web/contents/app/[id]/a%20b%231%3F.ts"
+        );
+        assert_eq!(url.fragment(), None);
+    }
 }

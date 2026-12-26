@@ -2,11 +2,15 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::id::PullRequestId;
+use crate::pipelines::CheckRollupState;
 
 /// Options for listing Pull requests. Defaults match the first-slice hardcoded UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestListOptions {
     pub include_authored: bool,
+    /// Also those the viewer reviewed. The Provider no longer asks for a review
+    /// of them.
+    pub include_reviewed: bool,
     pub drafts: DraftFilter,
 }
 
@@ -14,7 +18,8 @@ impl Default for PullRequestListOptions {
     fn default() -> Self {
         Self {
             include_authored: false,
-            drafts: DraftFilter::ReadyOnly,
+            include_reviewed: false,
+            drafts: DraftFilter::All,
         }
     }
 }
@@ -27,7 +32,7 @@ pub enum DraftFilter {
     All,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct PullRequestLabel {
     pub name: String,
     pub color: String,
@@ -91,6 +96,21 @@ pub struct PullRequestListQuery {
     pub sort: PullRequestListSort,
 }
 
+/// What a list row says besides its title, so a reviewer can choose what to
+/// open next.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PullRequestFacts {
+    pub checks: CheckRollupState,
+    pub additions: u32,
+    pub deletions: u32,
+    /// Comments in the viewer's pending review, which nobody else can see.
+    pub drafts: u32,
+    /// It cannot merge until somebody resolves conflicts with its base.
+    pub conflicts: bool,
+    /// Somebody asked the viewer for a review that they have not given yet.
+    pub awaits_viewer: bool,
+}
+
 /// One row in the Pull requests list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestListItem {
@@ -104,4 +124,5 @@ pub struct PullRequestListItem {
     pub labels: Vec<PullRequestLabel>,
     pub review_state: ReviewState,
     pub is_draft: bool,
+    pub facts: PullRequestFacts,
 }

@@ -1,6 +1,8 @@
+use chrono::{DateTime, Utc};
 use reviewdesk_core::{
-    Assignee, CodeownersRule, LocalStoreError, MergeableState, MetadataWriteCapabilities, Patch,
-    PullRequestDetail, PullRequestId, PullRequestLabel, PullRequestState, ReviewDecision, Reviewer,
+    Assignee, CodeownersRule, LocalStoreError, MergeMethod, MergeableState,
+    MetadataWriteCapabilities, Patch, PullRequestDetail, PullRequestId, PullRequestLabel,
+    PullRequestState, ReviewDecision, Reviewer, ReviewerStatus,
 };
 use serde::{Deserialize, Serialize};
 use turso::{Connection, Value, params};
@@ -17,6 +19,8 @@ struct StoredLabel {
 struct StoredReviewer {
     login: String,
     avatar_url: Option<String>,
+    #[serde(default)]
+    status: ReviewerStatus,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -65,8 +69,8 @@ pub async fn put_pull_request_detail(
         "
 insert into pull_request_details (
     id, title, body, author_login, author_avatar_url, is_draft, labels_json, web_url, reviewers_json,
-    assignees_json, head_ref, base_ref, review_decision, mergeable, state, auto_merge_enabled, codeowners_rules_json, write_capabilities_json
-) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+    assignees_json, head_ref, base_ref, review_decision, mergeable, state, auto_merge_enabled, codeowners_rules_json, write_capabilities_json, auto_merge_method, created_at
+) values (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
 on conflict(id) do update set
     title = excluded.title,
     body = excluded.body,
@@ -84,7 +88,9 @@ on conflict(id) do update set
     state = excluded.state,
     auto_merge_enabled = excluded.auto_merge_enabled,
     codeowners_rules_json = excluded.codeowners_rules_json,
-    write_capabilities_json = excluded.write_capabilities_json
+    write_capabilities_json = excluded.write_capabilities_json,
+    auto_merge_method = excluded.auto_merge_method,
+    created_at = excluded.created_at
 ",
         params![
             detail.id.as_str(),
@@ -102,9 +108,11 @@ on conflict(id) do update set
             review_decision_to_str(detail.review_decision),
             mergeable_to_str(detail.mergeable),
             state_to_str(detail.state),
-            i64::from(detail.auto_merge_enabled),
+            i64::from(detail.auto_merge.is_some()),
             codeowners.as_str(),
             capabilities.as_str(),
+            detail.auto_merge.map_or("", merge_method_to_str),
+            detail.created_at.map(|at| at.to_rfc3339()),
         ],
     )
     .await
@@ -122,7 +130,7 @@ pub async fn get_pull_request_detail(
             "
 select
     id, title, body, author_login, author_avatar_url, is_draft, labels_json, web_url, reviewers_json,
-    assignees_json, head_ref, base_ref, review_decision, mergeable, state, auto_merge_enabled, codeowners_rules_json, write_capabilities_json
+    assignees_json, head_ref, base_ref, review_decision, mergeable, state, auto_merge_enabled, codeowners_rules_json, write_capabilities_json, auto_merge_method, created_at
 from pull_request_details
 where id = ?1
 ",
@@ -158,7 +166,13 @@ where id = ?1
     let state = optional_text_at(&row, 14)?
         .map(|s| state_from_str(&s))
         .unwrap_or(PullRequestState::Open);
-    let auto_merge_enabled = bool_at(&row, 15).unwrap_or(false);
+    let auto_merge_method = optional_text_at(&row, 18)?.unwrap_or_default();
+    let created_at = optional_text_at(&row, 19)?
+        .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
+        .map(|at| at.with_timezone(&Utc));
+    let auto_merge = bool_at(&row, 15)
+        .unwrap_or(false)
+        .then(|| merge_method_from_str(&auto_merge_method));
     let codeowners_json = optional_text_at(&row, 16)?.unwrap_or_else(|| "[]".into());
     let capabilities_json = optional_text_at(&row, 17)?.unwrap_or_else(|| "{}".into());
 
@@ -171,6 +185,7 @@ where id = ?1
         is_draft,
         labels: decode_labels(&labels_json)?,
         web_url,
+        created_at,
         reviewers: decode_reviewers(&reviewers_json)?,
         assignees: decode_assignees(&assignees_json)?,
         head_ref,
@@ -178,10 +193,26 @@ where id = ?1
         review_decision,
         mergeable,
         state,
-        auto_merge_enabled,
+        auto_merge,
         codeowners_rules: decode_codeowners(&codeowners_json)?,
         write_capabilities: decode_capabilities(&capabilities_json)?,
     }))
+}
+
+fn merge_method_to_str(method: MergeMethod) -> &'static str {
+    match method {
+        MergeMethod::Merge => "merge",
+        MergeMethod::Squash => "squash",
+        MergeMethod::Rebase => "rebase",
+    }
+}
+
+fn merge_method_from_str(text: &str) -> MergeMethod {
+    match text {
+        "squash" => MergeMethod::Squash,
+        "rebase" => MergeMethod::Rebase,
+        _ => MergeMethod::Merge,
+    }
 }
 
 pub async fn put_patch(
@@ -255,6 +286,7 @@ fn encode_reviewers(reviewers: &[Reviewer]) -> Result<String, LocalStoreError> {
         .map(|reviewer| StoredReviewer {
             login: reviewer.login.clone(),
             avatar_url: reviewer.avatar_url.clone(),
+            status: reviewer.status,
         })
         .collect::<Vec<_>>();
     serde_json::to_string(&stored).map_err(|e| LocalStoreError::other(e.to_string()))
@@ -399,6 +431,7 @@ fn decode_reviewers(json: &str) -> Result<Vec<Reviewer>, LocalStoreError> {
         .map(|reviewer| Reviewer {
             login: reviewer.login,
             avatar_url: reviewer.avatar_url,
+            status: reviewer.status,
         })
         .collect())
 }
@@ -431,6 +464,18 @@ fn optional_text_at(row: &turso::Row, index: usize) -> Result<Option<String>, Lo
     }
 }
 
+fn bool_at(row: &turso::Row, index: usize) -> Result<bool, LocalStoreError> {
+    match row
+        .get_value(index)
+        .map_err(|e| LocalStoreError::other(e.to_string()))?
+    {
+        Value::Integer(value) => Ok(value != 0),
+        _ => Err(LocalStoreError::other(format!(
+            "expected integer at column {index}"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,17 +489,5 @@ mod tests {
     #[test]
     fn decode_labels_accepts_empty_array() {
         assert!(decode_labels("[]").unwrap().is_empty());
-    }
-}
-
-fn bool_at(row: &turso::Row, index: usize) -> Result<bool, LocalStoreError> {
-    match row
-        .get_value(index)
-        .map_err(|e| LocalStoreError::other(e.to_string()))?
-    {
-        Value::Integer(value) => Ok(value != 0),
-        _ => Err(LocalStoreError::other(format!(
-            "expected integer at column {index}"
-        ))),
     }
 }

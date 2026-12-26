@@ -4,12 +4,15 @@ use reviewdesk_core::{DraftFilter, PullRequestListOptions};
 ///
 /// GitHub's issue search returns **zero** hits for
 /// `review-requested:@me OR author:@me` (with or without parentheses), even
-/// though each side alone matches. When authored rows are requested, emit two
-/// queries so the Provider can merge.
+/// though each side alone matches. Each scope is its own query, so the Provider
+/// can merge them. The first one lists the reviews that the viewer owes.
 pub fn pull_request_search_queries(options: &PullRequestListOptions) -> Vec<String> {
     let mut queries = vec![compose("review-requested:@me", options.drafts)];
     if options.include_authored {
         queries.push(compose("author:@me", options.drafts));
+    }
+    if options.include_reviewed {
+        queries.push(compose("reviewed-by:@me", options.drafts));
     }
     queries
 }
@@ -39,15 +42,16 @@ mod tests {
     use reviewdesk_core::{DraftFilter, PullRequestListOptions};
 
     #[test]
-    fn default_options_are_requested_reviewer_ready_only() {
+    fn default_options_ask_for_requested_reviews_with_drafts() {
         let q = pull_request_search_queries(&PullRequestListOptions::default());
-        assert_eq!(q, vec!["is:open is:pr review-requested:@me draft:false"]);
+        assert_eq!(q, vec!["is:open is:pr review-requested:@me"]);
     }
 
     #[test]
-    fn include_authored_emits_separate_author_query() {
+    fn each_scope_is_a_query() {
         let options = PullRequestListOptions {
             include_authored: true,
+            include_reviewed: true,
             drafts: DraftFilter::ReadyOnly,
         };
         assert_eq!(
@@ -55,6 +59,7 @@ mod tests {
             vec![
                 "is:open is:pr review-requested:@me draft:false",
                 "is:open is:pr author:@me draft:false",
+                "is:open is:pr reviewed-by:@me draft:false",
             ]
         );
     }
@@ -63,6 +68,7 @@ mod tests {
     fn drafts_only_uses_draft_true() {
         let options = PullRequestListOptions {
             include_authored: false,
+            include_reviewed: false,
             drafts: DraftFilter::DraftsOnly,
         };
         assert_eq!(
@@ -75,6 +81,7 @@ mod tests {
     fn all_drafts_omits_draft_qualifier() {
         let options = PullRequestListOptions {
             include_authored: false,
+            include_reviewed: false,
             drafts: DraftFilter::All,
         };
         assert_eq!(

@@ -45,6 +45,10 @@ impl LocalStoreError {
 /// Local-first cache for the Pull requests list, pull-request metadata, and patches.
 ///
 /// Turso and SQL stay in the implementation crate; UI and sync depend on this trait only.
+/// Paths the reviewer marked as viewed, each with a fingerprint of its Patch at
+/// that time. A file whose fingerprint differs has changed since.
+pub type ViewedFiles = std::collections::BTreeMap<String, String>;
+
 #[async_trait]
 pub trait LocalStore: Send + Sync {
     /// Schema version after the latest successful migration.
@@ -54,6 +58,12 @@ pub trait LocalStore: Send + Sync {
     async fn sync_pull_requests(
         &self,
         items: &[PullRequestListItem],
+    ) -> Result<(), LocalStoreError>;
+
+    /// Inserts or replaces one Pull requests row and leaves the others alone.
+    async fn put_pull_request_list_item(
+        &self,
+        item: &PullRequestListItem,
     ) -> Result<(), LocalStoreError>;
 
     /// Lists Pull requests rows matching `query` (filters, sort). Does not load Patch blobs.
@@ -146,4 +156,14 @@ pub trait LocalStore: Send + Sync {
         &self,
         id: &PullRequestId,
     ) -> Result<Option<PipelinesSnapshot>, LocalStoreError>;
+
+    /// Replaces the files the reviewer marked as viewed on a pull request.
+    async fn put_viewed_files(
+        &self,
+        id: &PullRequestId,
+        files: &ViewedFiles,
+    ) -> Result<(), LocalStoreError>;
+
+    /// Returns the viewed files, or none when nothing was marked.
+    async fn get_viewed_files(&self, id: &PullRequestId) -> Result<ViewedFiles, LocalStoreError>;
 }

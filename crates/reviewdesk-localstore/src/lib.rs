@@ -8,6 +8,7 @@ mod pipelines;
 mod pull_request_list;
 mod store;
 mod threads;
+mod viewed;
 mod views;
 
 pub use store::TursoLocalStore;
