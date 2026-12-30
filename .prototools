@@ -1,6 +1,6 @@
 # Task runner and CLI tools: managed by proto, not by moon's language toolchain
 moon = "2.6.10"
-proto = "0.65.2"
+proto = "0.65.3"
 
 # Rust channel/version: proto pin; moon inherits via versionFromPrototools.
 rust = "1.101.0"
