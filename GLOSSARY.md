@@ -80,6 +80,10 @@ _Avoid_: CI badge, combined status (as the product name), build status
 The UI that shows a Patch and the Threads anchored on it. Lives under the Files tab of the Review pane.
 _Avoid_: editor, diff view (as the domain name), Annotation
 
+**Viewed**:
+A mark the reviewer puts on a changed file in the Diff surface after reading it. It lives in LocalStore, is not sent to the Provider, and goes away when that file's part of the Patch changes.
+_Avoid_: Reviewed, read (that is Mark read, for Notification threads)
+
 **Thread**:
 An anchored conversation of Review comments on a pull request, shared by Conversation and the Diff surface. Resolve state and outdatedness belong to the Thread.
 _Avoid_: Annotation, comment thread (as the type name), discussion

@@ -4,9 +4,10 @@
 //! #23 extends discovery, focus re-sync, and missing-name toast.
 
 mod adapter;
+mod contrast;
 mod discovery;
 mod fallback;
-mod sync;
+pub(crate) mod sync;
 
 pub use discovery::discover_macos;
 pub use sync::{

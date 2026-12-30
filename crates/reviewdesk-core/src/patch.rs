@@ -1,20 +1,18 @@
 use std::fmt;
+use std::sync::Arc;
 
-/// Unified-diff text suitable for `DiffFile::parse`.
+/// Unified-diff text suitable for `DiffFile::parse`. Clones share the text, which
+/// can be many megabytes, and comparing two clones does not read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Patch(String);
+pub struct Patch(Arc<str>);
 
 impl Patch {
     pub fn new(text: impl Into<String>) -> Self {
-        Self(text.into())
+        Self(text.into().into())
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    pub fn into_inner(self) -> String {
-        self.0
     }
 }
 
